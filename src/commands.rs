@@ -16,6 +16,7 @@ fn parse_csv(s: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default)]
 pub struct AddArgs {
     pub title: String,
     pub priority: String,
@@ -25,18 +26,25 @@ pub struct AddArgs {
     pub agent: Option<String>,
     pub description: Option<String>,
     pub instructions: Option<String>,
+    pub quadrant: Option<String>,
+    pub delegate: Option<String>,
+    pub follow_up: Option<String>,
 }
 
+#[derive(Default)]
 pub struct ListArgs {
     pub status: Option<String>,
     pub agent: Option<String>,
     pub project: Option<String>,
     pub tag: Option<String>,
     pub due_before: Option<String>,
+    /// Only tasks delegated to this person (ignoring case).
+    pub delegate: Option<String>,
     /// List services instead of tasks.
     pub services: bool,
 }
 
+#[derive(Default)]
 pub struct EditArgs {
     pub title: Option<String>,
     pub priority: Option<String>,
@@ -51,16 +59,90 @@ pub struct EditArgs {
     pub recur: Option<String>,
     /// `Some(true)` makes the task a service, `Some(false)` a normal task.
     pub service: Option<bool>,
+    /// An empty string clears the quadrant, the delegate, or the follow-up date.
+    pub quadrant: Option<String>,
+    pub delegate: Option<String>,
+    pub follow_up: Option<String>,
+}
+
+/// Apply the quadrant / delegate / follow-up / agent changes of an add or edit to `t`.
+///
+/// Rules (the one place they live; the server reuses it through `add_as`/`edit_as`):
+/// only a human may touch delegation; the delegate must be in `people` (stored in the
+/// person's own spelling); `delegate` and `agent` are exclusive and setting one clears the
+/// other; clearing the delegate clears the follow-up; a follow-up needs a delegate.
+pub(crate) fn apply_assignment(
+    t: &mut Task,
+    people: &[db::Person],
+    actor: Actor,
+    agent: Option<&str>,
+    quadrant: Option<&str>,
+    delegate: Option<&str>,
+    follow_up: Option<&str>,
+    today: chrono::NaiveDate,
+) -> Result<(), String> {
+    if let Some(q) = quadrant {
+        t.quadrant = if q.is_empty() { None } else { Some(crate::task::Quadrant::from_str(q)?) };
+    }
+    if actor == Actor::Agent && (delegate.is_some() || follow_up.is_some()) {
+        return Err(format!("only a human can delegate task {} (TASK_AGENT is set)", t.id));
+    }
+    let new_agent = agent.filter(|a| !a.is_empty());
+    let new_delegate = delegate.filter(|d| !d.is_empty());
+    if new_agent.is_some() && new_delegate.is_some() {
+        return Err("a task is assigned to an agent or delegated to a person, not both".to_string());
+    }
+    if let Some(a) = agent {
+        t.agent = new_agent.map(str::to_string);
+        if new_agent.is_some() {
+            t.delegate = None;
+            t.follow_up = None;
+        }
+    }
+    if let Some(d) = delegate {
+        if d.is_empty() {
+            t.delegate = None;
+            t.follow_up = None;
+        } else {
+            let person = people
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(d.trim()))
+                .ok_or_else(|| format!("No person '{}'. Add them first with `task people add`", d))?;
+            t.delegate = Some(person.name.clone());
+            t.agent = None;
+        }
+    }
+    if let Some(f) = follow_up {
+        if f.is_empty() {
+            t.follow_up = None;
+        } else {
+            if t.delegate.is_none() {
+                return Err("a follow-up date needs a delegate (--delegate)".to_string());
+            }
+            t.follow_up = Some(
+                parser::parse_due_date_input(f, today)
+                    .ok_or_else(|| format!("Invalid follow-up date: '{}'. Use YYYY-MM-DD or a weekday", f))?,
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn add(path: &Path, args: AddArgs) -> Result<String, (i32, String)> {
-    // A task added to a project with a default agent goes to that agent unless one is given.
-    // Looked up before the write transaction opens: a second connection would block on its lock.
+    add_as(path, args, Actor::Human)
+}
+
+pub fn add_as(path: &Path, args: AddArgs, actor: Actor) -> Result<String, (i32, String)> {
+    // A task added to a project with a default agent goes to that agent unless one is given
+    // (or it is delegated to a person). Looked up before the write transaction opens:
+    // a second connection would block on its lock.
+    let delegating = args.delegate.as_deref().is_some_and(|d| !d.is_empty());
     let agent = match (args.agent, args.project.as_deref()) {
         (Some(a), _) => Some(a),
-        (None, Some(p)) => db::get_project(path, p).map_err(|e| (1, e))?.and_then(|p| p.default_agent),
-        (None, None) => None,
+        (None, Some(p)) if !delegating => db::get_project(path, p).map_err(|e| (1, e))?.and_then(|p| p.default_agent),
+        _ => None,
     };
+    let people = db::list_people(path).map_err(|e| (1, e))?;
     let mut task_file = db::begin(path).map_err(|e| (1, e))?;
     let priority = Priority::from_str(&args.priority).map_err(|e| (1, e))?;
     let today = chrono::Local::now().date_naive();
@@ -73,7 +155,7 @@ pub fn add(path: &Path, args: AddArgs) -> Result<String, (i32, String)> {
 
     let id = task_file.next_id;
     task_file.next_id += 1;
-    task_file.tasks.push(Task {
+    let mut task = Task {
         id,
         title: args.title.clone(),
         status: Status::Open,
@@ -89,8 +171,11 @@ pub fn add(path: &Path, args: AddArgs) -> Result<String, (i32, String)> {
         notes: Vec::new(),
         agent,
         effort: None,
-        work_status: None, kind: Default::default(), paused: false,
-    });
+        work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
+    };
+    apply_assignment(&mut task, &people, actor, None, args.quadrant.as_deref(), args.delegate.as_deref(), args.follow_up.as_deref(), today)
+        .map_err(|e| (1, e))?;
+    task_file.tasks.push(task);
     task_file.commit().map_err(|e| (1, e))?;
     Ok(format!("Created task {}: {}", id, args.title))
 }
@@ -146,7 +231,12 @@ pub fn list(path: &Path, args: ListArgs) -> Result<String, (i32, String)> {
         })
         .transpose()?;
 
-    let rows: Vec<Task> = task_file.tasks.into_iter().filter(|t| t.is_service() == args.services).collect();
+    let rows: Vec<Task> = task_file
+        .tasks
+        .into_iter()
+        .filter(|t| t.is_service() == args.services)
+        .filter(|t| args.delegate.as_deref().is_none_or(|d| t.delegate.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(d))))
+        .collect();
     let tasks = filter_and_sort_tasks(
         &rows,
         status_filter,
@@ -163,7 +253,8 @@ pub fn list(path: &Path, args: ListArgs) -> Result<String, (i32, String)> {
     for t in tasks {
         let due = t.due_date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "-".to_string());
         let status = if t.status == Status::Done { "x" } else { " " };
-        lines.push(format!("[{}] {:>4}  {:<8} {:<10}  {}", status, t.id, t.priority, due, t.title));
+        let who = t.delegate.as_deref().map(|d| format!("  -> {}", d)).unwrap_or_default();
+        lines.push(format!("[{}] {:>4}  {:<8} {:<10}  {}{}", status, t.id, t.priority, due, t.title, who));
     }
     Ok(lines.join("\n"))
 }
@@ -184,7 +275,8 @@ pub fn next(path: &Path, notes_dir: &Path, args: NextArgs) -> Result<String, (i3
     let tasks = crate::agent::eligible(&task_file.tasks, &agent, today);
 
     if args.json {
-        let v = crate::agent::queue_json(&agent, notes_dir, &tasks, args.limit);
+        let people = db::list_people(path).map_err(|e| (1, e))?;
+        let v = crate::agent::queue_json(&agent, notes_dir, &tasks, &people, args.limit);
         return serde_json::to_string_pretty(&v).map_err(|e| (1, e.to_string()));
     }
     if tasks.is_empty() {
@@ -323,6 +415,15 @@ pub fn show(path: &Path, id: u32) -> Result<String, (i32, String)> {
     if let Some(ref a) = t.agent {
         out.push_str(&format!("agent: {}\n", a));
     }
+    if let Some(ref q) = t.quadrant {
+        out.push_str(&format!("quadrant: {}\n", q));
+    }
+    if let Some(ref d) = t.delegate {
+        out.push_str(&format!("delegate: {}\n", d));
+    }
+    if let Some(d) = t.follow_up {
+        out.push_str(&format!("follow_up: {}\n", d.format("%Y-%m-%d")));
+    }
     if let Some(ref e) = t.effort {
         out.push_str(&format!("effort: {}\n", e));
     }
@@ -369,6 +470,8 @@ pub fn edit_as(path: &Path, id: u32, args: EditArgs, actor: Actor, force: bool) 
     if actor == Actor::Agent && args.agent.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("human")) {
         return Err((1, format!("only a human can reassign task {} to human (TASK_AGENT is set)", id)));
     }
+    // Read before the write transaction opens: a second connection would block on its lock.
+    let people = db::list_people(path).map_err(|e| (1, e))?;
     let mut task_file = db::begin(path).map_err(|e| (1, e))?;
     let today = chrono::Local::now().date_naive();
     let priority = args.priority.as_deref().map(Priority::from_str).transpose().map_err(|e| (1, e))?;
@@ -398,9 +501,8 @@ pub fn edit_as(path: &Path, id: u32, args: EditArgs, actor: Actor, force: bool) 
     if let Some(tg) = tags {
         t.tags = tg;
     }
-    if let Some(a) = args.agent {
-        t.agent = Some(a);
-    }
+    apply_assignment(t, &people, actor, args.agent.as_deref(), args.quadrant.as_deref(), args.delegate.as_deref(), args.follow_up.as_deref(), today)
+        .map_err(|e| (1, e))?;
     if let Some(d) = args.description {
         t.description = Some(d);
     }
@@ -530,6 +632,50 @@ pub fn project(path: &Path, cmd: crate::cli::ProjectCommand) -> Result<String, (
     }
 }
 
+// -- People --
+
+fn format_person(p: &db::Person) -> String {
+    match &p.description {
+        Some(d) => format!("{} — {}", p.name, d),
+        None => p.name.clone(),
+    }
+}
+
+/// Dispatch a `task people` subcommand.
+pub fn people(path: &Path, cmd: crate::cli::PeopleCommand) -> Result<String, (i32, String)> {
+    use crate::cli::PeopleCommand as P;
+    let err = |e: String| (1, e);
+    match cmd {
+        P::List { json } => {
+            let people = db::list_people(path).map_err(err)?;
+            if json {
+                return serde_json::to_string_pretty(&people).map_err(|e| (1, e.to_string()));
+            }
+            if people.is_empty() {
+                return Ok("No people.".to_string());
+            }
+            Ok(people.iter().map(format_person).collect::<Vec<_>>().join("\n"))
+        }
+        P::Add { name, description } => {
+            let p = db::create_person(path, &name, description.as_deref()).map_err(err)?;
+            Ok(format!("Added {}", p.name))
+        }
+        P::Edit { name, rename, description } => {
+            let p = db::update_person(path, &name, rename.as_deref(), description.as_deref())
+                .map_err(err)?
+                .ok_or_else(|| (1, format!("Person '{}' not found", name)))?;
+            Ok(format!("Updated {}", p.name))
+        }
+        P::Rm { name } => {
+            if db::delete_person(path, &name).map_err(err)? {
+                Ok(format!("Removed {}", name))
+            } else {
+                Err((1, format!("Person '{}' not found", name)))
+            }
+        }
+    }
+}
+
 // -- Services --
 
 /// Dispatch a `task service` subcommand. `caller` is the agent identity in
@@ -539,9 +685,9 @@ pub fn service(path: &Path, cmd: crate::cli::ServiceCommand, caller: Option<&str
     let today = chrono::Local::now().date_naive();
     match cmd {
         S::Add { title, recur, due, agent, priority, project, tags, description, instructions } => {
-            service_add(path, AddArgs { title, priority, due, project, tags, agent, description, instructions }, &recur, today)
+            service_add(path, AddArgs { title, priority, due, project, tags, agent, description, instructions, ..Default::default() }, &recur, today)
         }
-        S::List => list(path, ListArgs { status: None, agent: None, project: None, tag: None, due_before: None, services: true }),
+        S::List => list(path, ListArgs { status: None, agent: None, project: None, tag: None, due_before: None, services: true, ..Default::default() }),
         S::Show { id } => {
             load_service(path, id)?;
             show(path, id)
@@ -608,7 +754,7 @@ pub fn service_add(path: &Path, args: AddArgs, recur: &str, today: chrono::Naive
         effort: None,
         work_status: None,
         kind: crate::task::TaskKind::Service,
-        paused: false,
+        paused: false, quadrant: None, delegate: None, follow_up: None,
     });
     task_file.commit().map_err(|e| (1, e))?;
     Ok(format!("Created service {}: {} (next run {})", id, args.title, due_date))
@@ -739,7 +885,7 @@ mod tests {
             notes: Vec::new(),
             agent: Some(agent.to_string()),
             effort: None,
-            work_status: None, kind: Default::default(), paused: false,
+            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 
@@ -754,6 +900,7 @@ mod tests {
             tags: Some("a,b".to_string()),
             agent: Some("bot".to_string()),
             description: Some("desc".to_string()), instructions: None,
+            ..Default::default()
         }).unwrap();
         assert!(msg.contains("Created task 1"));
 
@@ -769,6 +916,7 @@ mod tests {
         let err = add(&path, AddArgs {
             title: "X".to_string(), priority: "urgent".to_string(), due: None,
             project: None, tags: None, agent: None, description: None, instructions: None,
+            ..Default::default()
         }).unwrap_err();
         assert_eq!(err.0, 1);
         assert!(err.1.contains("Invalid priority"));
@@ -780,12 +928,13 @@ mod tests {
         let err = add(&path, AddArgs {
             title: "X".to_string(), priority: "medium".to_string(), due: Some("2000-01-01".to_string()),
             project: None, tags: None, agent: None, description: None, instructions: None,
+            ..Default::default()
         }).unwrap_err();
         assert!(err.1.contains("in the past"), "{}", err.1);
         assert!(db::load(&path).unwrap().tasks.is_empty());
 
-        add(&path, AddArgs { title: "Y".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
-        let err = edit(&path, 1, EditArgs { title: None, priority: None, due: Some("2000-01-01".to_string()), project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: None, service: None }).unwrap_err();
+        add(&path, AddArgs { title: "Y".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
+        let err = edit(&path, 1, EditArgs { title: None, priority: None, due: Some("2000-01-01".to_string()), project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: None, service: None, ..Default::default() }).unwrap_err();
         assert!(err.1.contains("in the past"), "{}", err.1);
         assert!(db::load(&path).unwrap().tasks[0].due_date.is_none());
     }
@@ -793,11 +942,11 @@ mod tests {
     #[test]
     fn test_list_filters_by_status_and_agent() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Open task".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: Some("bot".to_string()), description: None, instructions: None }).unwrap();
-        add(&path, AddArgs { title: "Other agent".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: Some("human".to_string()), description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Open task".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: Some("bot".to_string()), description: None, instructions: None, ..Default::default() }).unwrap();
+        add(&path, AddArgs { title: "Other agent".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: Some("human".to_string()), description: None, instructions: None, ..Default::default() }).unwrap();
         done(&path, 2).unwrap();
 
-        let out = list(&path, ListArgs { status: Some("open".to_string()), agent: Some("bot".to_string()), project: None, tag: None, due_before: None, services: false }).unwrap();
+        let out = list(&path, ListArgs { status: Some("open".to_string()), agent: Some("bot".to_string()), project: None, tag: None, due_before: None, services: false, ..Default::default() }).unwrap();
         assert!(out.contains("Open task"));
         assert!(!out.contains("Other agent"));
     }
@@ -805,14 +954,14 @@ mod tests {
     #[test]
     fn test_list_no_matches() {
         let (_dir, path) = setup();
-        let out = list(&path, ListArgs { status: None, agent: Some("nobody".to_string()), project: None, tag: None, due_before: None, services: false }).unwrap();
+        let out = list(&path, ListArgs { status: None, agent: Some("nobody".to_string()), project: None, tag: None, due_before: None, services: false, ..Default::default() }).unwrap();
         assert_eq!(out, "No matching tasks.");
     }
 
     #[test]
     fn test_show_existing_task() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Show me".to_string(), priority: "low".to_string(), due: None, project: None, tags: None, agent: None, description: Some("body text".to_string()), instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Show me".to_string(), priority: "low".to_string(), due: None, project: None, tags: None, agent: None, description: Some("body text".to_string()), instructions: None, ..Default::default() }).unwrap();
         let out = show(&path, 1).unwrap();
         assert!(out.contains("Show me"));
         assert!(out.contains("priority: low"));
@@ -822,11 +971,11 @@ mod tests {
     #[test]
     fn test_instructions_add_show_edit_roundtrip() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Ins".to_string(), priority: "low".to_string(), due: None, project: None, tags: None, agent: None, description: Some("the desc".to_string()), instructions: Some("do step 1".to_string()) }).unwrap();
+        add(&path, AddArgs { title: "Ins".to_string(), priority: "low".to_string(), due: None, project: None, tags: None, agent: None, description: Some("the desc".to_string()), instructions: Some("do step 1".to_string()), ..Default::default() }).unwrap();
         let out = show(&path, 1).unwrap();
         assert!(out.contains("the desc"));
         assert!(out.contains("## Instructions\ndo step 1"));
-        edit(&path, 1, EditArgs { title: None, priority: None, due: None, project: None, tags: None, agent: None, description: None, instructions: Some("do step 2".to_string()), effort: None, work_status: None, recur: None, service: None }).unwrap();
+        edit(&path, 1, EditArgs { title: None, priority: None, due: None, project: None, tags: None, agent: None, description: None, instructions: Some("do step 2".to_string()), effort: None, work_status: None, recur: None, service: None, ..Default::default() }).unwrap();
         let tf = db::load(&path).unwrap();
         assert_eq!(tf.tasks[0].instructions.as_deref(), Some("do step 2"));
         assert_eq!(tf.tasks[0].description.as_deref(), Some("the desc"));
@@ -843,8 +992,8 @@ mod tests {
     #[test]
     fn test_edit_updates_only_given_fields() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Original".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
-        edit(&path, 1, EditArgs { title: None, priority: Some("critical".to_string()), due: None, project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: None, service: None }).unwrap();
+        add(&path, AddArgs { title: "Original".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
+        edit(&path, 1, EditArgs { title: None, priority: Some("critical".to_string()), due: None, project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: None, service: None, ..Default::default() }).unwrap();
 
         let tf = db::load(&path).unwrap();
         assert_eq!(tf.tasks[0].title, "Original");
@@ -855,14 +1004,14 @@ mod tests {
     #[test]
     fn test_edit_missing_task_errors() {
         let (_dir, path) = setup();
-        let err = edit(&path, 1, EditArgs { title: Some("x".to_string()), priority: None, due: None, project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: None, service: None }).unwrap_err();
+        let err = edit(&path, 1, EditArgs { title: Some("x".to_string()), priority: None, due: None, project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: None, service: None, ..Default::default() }).unwrap_err();
         assert_eq!(err.0, 1);
     }
 
     #[test]
     fn test_done_marks_status_done() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Finish me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Finish me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
         let msg = done(&path, 1).unwrap();
         assert_eq!(msg, "Completed task 1");
 
@@ -873,7 +1022,7 @@ mod tests {
     #[test]
     fn test_done_recurring_task_spawns_next_occurrence() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Recurring".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Recurring".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
         {
             let mut tf = db::load(&path).unwrap();
             tf.tasks[0].due_date = chrono::NaiveDate::from_ymd_opt(2026, 1, 5);
@@ -901,6 +1050,7 @@ mod tests {
             title: "Recurring".to_string(), priority: "medium".to_string(),
             due: None, project: None, tags: None,
             agent: Some("bot".to_string()), description: None, instructions: None,
+            ..Default::default()
         }).unwrap();
         {
             let mut tf = db::load(&path).unwrap();
@@ -919,7 +1069,7 @@ mod tests {
     #[test]
     fn test_done_already_done_is_a_noop_message() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "T".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "T".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
         done(&path, 1).unwrap();
         let msg = done(&path, 1).unwrap();
         assert_eq!(msg, "Task 1 already done");
@@ -928,7 +1078,7 @@ mod tests {
     #[test]
     fn test_reopen_sets_status_open() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "T".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "T".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
         done(&path, 1).unwrap();
         reopen(&path, 1).unwrap();
         let tf = db::load(&path).unwrap();
@@ -938,7 +1088,7 @@ mod tests {
     #[test]
     fn test_rm_deletes_task() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Doomed".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Doomed".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
         let msg = rm(&path, 1).unwrap();
         assert!(msg.contains("Doomed"));
         let tf = db::load(&path).unwrap();
@@ -955,12 +1105,13 @@ mod tests {
     #[test]
     fn test_edit_sets_work_status_and_show_prints_it() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Track me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Track me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
 
         edit(&path, 1, EditArgs {
             title: None, priority: None, due: None, project: None, tags: None,
             agent: None, description: None, instructions: None, effort: None,
             work_status: Some("in-progress".to_string()), recur: None, service: None,
+            ..Default::default()
         }).unwrap();
 
         let output = show(&path, 1).unwrap();
@@ -970,12 +1121,13 @@ mod tests {
     #[test]
     fn test_edit_invalid_work_status_returns_error() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Track me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Track me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
 
         let result = edit(&path, 1, EditArgs {
             title: None, priority: None, due: None, project: None, tags: None,
             agent: None, description: None, instructions: None, effort: None,
             work_status: Some("bogus".to_string()), recur: None, service: None,
+            ..Default::default()
         });
         assert!(result.is_err());
     }
@@ -983,12 +1135,13 @@ mod tests {
     #[test]
     fn test_edit_sets_recurrence_and_show_prints_it() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Recur me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Recur me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
 
         edit(&path, 1, EditArgs {
             title: None, priority: None, due: None, project: None, tags: None,
             agent: None, description: None, instructions: None, effort: None, work_status: None, service: None,
             recur: Some("weekly:fri".to_string()),
+            ..Default::default()
         }).unwrap();
 
         let output = show(&path, 1).unwrap();
@@ -998,12 +1151,13 @@ mod tests {
     #[test]
     fn test_edit_invalid_recurrence_returns_error() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Recur me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Recur me".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
 
         let result = edit(&path, 1, EditArgs {
             title: None, priority: None, due: None, project: None, tags: None,
             agent: None, description: None, instructions: None, effort: None, work_status: None, service: None,
             recur: Some("bogus".to_string()),
+            ..Default::default()
         });
         assert!(result.is_err());
     }
@@ -1016,6 +1170,7 @@ mod tests {
         let args = AddArgs {
             title: "Sync".to_string(), priority: "medium".to_string(), due: Some(due.to_string()),
             project: None, tags: None, agent: Some("Bot".to_string()), description: None, instructions: None,
+            ..Default::default()
         };
         service_add(path, args, "daily", d("2000-01-01")).unwrap();
     }
@@ -1055,13 +1210,13 @@ mod tests {
         assert!(service_run(&path, 1, true, None, Some("Other"), d("2026-10-10"), false).is_err());
         set_paused(&path, 1, true, d("2026-10-10")).unwrap();
         assert!(service_run(&path, 1, true, None, None, d("2026-10-10"), false).unwrap_err().1.contains("paused"));
-        add(&path, AddArgs { title: "Plain".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
+        add(&path, AddArgs { title: "Plain".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
         assert!(service_run(&path, 2, true, None, None, d("2026-10-10"), false).is_err());
         assert!(db::list_runs(&path, 1, 10, None).unwrap().is_empty());
     }
 
     fn add_bot_task(path: &Path) {
-        add(path, AddArgs { title: "Work".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: Some("Bot".to_string()), description: None, instructions: None }).unwrap();
+        add(path, AddArgs { title: "Work".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: Some("Bot".to_string()), description: None, instructions: None, ..Default::default() }).unwrap();
     }
 
     #[test]
@@ -1140,9 +1295,9 @@ mod tests {
     fn test_services_hidden_from_list_and_done_refused_and_rm_drops_runs() {
         let (_dir, path) = setup();
         add_service(&path, "2026-10-01");
-        let plain = ListArgs { status: None, agent: None, project: None, tag: None, due_before: None, services: false };
+        let plain = ListArgs { status: None, agent: None, project: None, tag: None, due_before: None, services: false, ..Default::default() };
         assert_eq!(list(&path, plain).unwrap(), "No matching tasks.");
-        let svc = ListArgs { status: None, agent: None, project: None, tag: None, due_before: None, services: true };
+        let svc = ListArgs { status: None, agent: None, project: None, tag: None, due_before: None, services: true, ..Default::default() };
         assert!(list(&path, svc).unwrap().contains("Sync"));
         assert!(done(&path, 1).is_err());
         assert!(show(&path, 1).unwrap().contains("kind: service"));
@@ -1154,12 +1309,12 @@ mod tests {
     #[test]
     fn test_edit_service_requires_recurrence_and_failing_only_on_services() {
         let (_dir, path) = setup();
-        add(&path, AddArgs { title: "Plain".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None }).unwrap();
-        let to_service = EditArgs { title: None, priority: None, due: None, project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: None, service: Some(true) };
+        add(&path, AddArgs { title: "Plain".to_string(), priority: "medium".to_string(), due: None, project: None, tags: None, agent: None, description: None, instructions: None, ..Default::default() }).unwrap();
+        let to_service = EditArgs { title: None, priority: None, due: None, project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: None, service: Some(true), ..Default::default() };
         assert!(edit(&path, 1, to_service).unwrap_err().1.contains("recurrence"));
-        let failing = EditArgs { title: None, priority: None, due: None, project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: Some("failing".to_string()), recur: None, service: None };
+        let failing = EditArgs { title: None, priority: None, due: None, project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: Some("failing".to_string()), recur: None, service: None, ..Default::default() };
         assert!(edit(&path, 1, failing).is_err());
-        let ok = EditArgs { title: None, priority: None, due: Some("2099-01-01".to_string()), project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: Some("weekly".to_string()), service: Some(true) };
+        let ok = EditArgs { title: None, priority: None, due: Some("2099-01-01".to_string()), project: None, tags: None, agent: None, description: None, instructions: None, effort: None, work_status: None, recur: Some("weekly".to_string()), service: Some(true), ..Default::default() };
         edit(&path, 1, ok).unwrap();
         assert!(db::load(&path).unwrap().tasks[0].is_service());
     }
@@ -1173,7 +1328,7 @@ mod tests {
         assert!(project(&path, P::Add { name: "X".into(), description: None, status: Some("bogus".into()), color: None, agent: None, due: None }).is_err());
 
         // Default agent fills in when none is given, and never overrides an explicit one.
-        let add_in_lab = |agent: Option<&str>| AddArgs { title: "T".into(), priority: "medium".into(), due: None, project: Some("Lab".into()), tags: None, agent: agent.map(String::from), description: None, instructions: None };
+        let add_in_lab = |agent: Option<&str>| AddArgs { title: "T".into(), priority: "medium".into(), due: None, project: Some("Lab".into()), tags: None, agent: agent.map(String::from), description: None, instructions: None, ..Default::default() };
         add(&path, add_in_lab(None)).unwrap();
         add(&path, add_in_lab(Some("Other"))).unwrap();
         let tf = db::load(&path).unwrap();
@@ -1186,5 +1341,147 @@ mod tests {
         assert!(project(&path, P::List { all: true, json: false }).unwrap().contains("Rack [archived]"));
         project(&path, P::Delete { name: "Rack".into() }).unwrap();
         assert!(project(&path, P::Show { name: "Rack".into(), json: false }).is_err());
+    }
+    // -- delegation and quadrant --
+
+    fn plain(title: &str) -> AddArgs {
+        AddArgs { title: title.into(), priority: "medium".into(), ..Default::default() }
+    }
+    fn delegate_edit(delegate: &str) -> EditArgs {
+        EditArgs { delegate: Some(delegate.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn delegate_requires_existing_person_and_uses_canonical_case() {
+        let (_dir, path) = setup();
+        add(&path, plain("T")).unwrap();
+        let err = edit(&path, 1, delegate_edit("dana")).unwrap_err();
+        assert!(err.1.contains("task people add"), "{}", err.1);
+        db::create_person(&path, "Dana", None).unwrap();
+        edit(&path, 1, delegate_edit("DANA")).unwrap();
+        assert_eq!(db::load(&path).unwrap().tasks[0].delegate.as_deref(), Some("Dana"));
+        // Also on add.
+        add(&path, AddArgs { delegate: Some("dana".into()), ..plain("U") }).unwrap();
+        assert_eq!(db::load(&path).unwrap().tasks[1].delegate.as_deref(), Some("Dana"));
+        assert!(add(&path, AddArgs { delegate: Some("zed".into()), ..plain("V") }).is_err());
+    }
+
+    #[test]
+    fn delegating_clears_agent_and_assigning_agent_clears_delegate() {
+        let (_dir, path) = setup();
+        db::create_person(&path, "Dana", None).unwrap();
+        add(&path, AddArgs { agent: Some("bot".into()), ..plain("T") }).unwrap();
+        edit(&path, 1, EditArgs { delegate: Some("Dana".into()), follow_up: Some("2099-01-05".into()), ..Default::default() }).unwrap();
+        let t = db::load(&path).unwrap().tasks.remove(0);
+        assert_eq!((t.agent.as_deref(), t.delegate.as_deref()), (None, Some("Dana")));
+        edit(&path, 1, EditArgs { agent: Some("bot".into()), ..Default::default() }).unwrap();
+        let t = db::load(&path).unwrap().tasks.remove(0);
+        assert_eq!((t.agent.as_deref(), t.delegate.as_deref(), t.follow_up), (Some("bot"), None, None));
+        // Both in one call is ambiguous.
+        assert!(edit(&path, 1, EditArgs { agent: Some("bot".into()), delegate: Some("Dana".into()), ..Default::default() }).is_err());
+        // A project's default agent does not override an explicit delegate.
+        project(&path, crate::cli::ProjectCommand::Add { name: "Lab".into(), description: None, status: None, color: None, agent: Some("Home".into()), due: None }).unwrap();
+        add(&path, AddArgs { project: Some("Lab".into()), delegate: Some("Dana".into()), ..plain("U") }).unwrap();
+        let t = db::load(&path).unwrap().tasks.remove(1);
+        assert_eq!((t.agent, t.delegate.as_deref()), (None, Some("Dana")));
+    }
+
+    #[test]
+    fn follow_up_without_delegate_is_rejected() {
+        let (_dir, path) = setup();
+        add(&path, plain("T")).unwrap();
+        assert!(edit(&path, 1, EditArgs { follow_up: Some("2099-01-05".into()), ..Default::default() }).is_err());
+        assert!(add(&path, AddArgs { follow_up: Some("2099-01-05".into()), ..plain("U") }).is_err());
+    }
+
+    #[test]
+    fn clearing_delegate_clears_follow_up() {
+        let (_dir, path) = setup();
+        db::create_person(&path, "Dana", None).unwrap();
+        add(&path, plain("T")).unwrap();
+        edit(&path, 1, EditArgs { delegate: Some("Dana".into()), follow_up: Some("2099-01-05".into()), ..Default::default() }).unwrap();
+        edit(&path, 1, delegate_edit("")).unwrap();
+        let t = db::load(&path).unwrap().tasks.remove(0);
+        assert_eq!((t.delegate, t.follow_up), (None, None));
+        // Follow-up alone can be cleared with an empty string too.
+        edit(&path, 1, EditArgs { delegate: Some("Dana".into()), follow_up: Some("2099-01-05".into()), ..Default::default() }).unwrap();
+        edit(&path, 1, EditArgs { follow_up: Some("".into()), ..Default::default() }).unwrap();
+        let t = db::load(&path).unwrap().tasks.remove(0);
+        assert_eq!((t.delegate.as_deref(), t.follow_up), (Some("Dana"), None));
+    }
+
+    #[test]
+    fn follow_up_accepts_relative_dates_and_past_dates() {
+        let (_dir, path) = setup();
+        db::create_person(&path, "Dana", None).unwrap();
+        add(&path, plain("T")).unwrap();
+        edit(&path, 1, EditArgs { delegate: Some("Dana".into()), follow_up: Some("fri".into()), ..Default::default() }).unwrap();
+        assert!(db::load(&path).unwrap().tasks[0].follow_up.is_some());
+        edit(&path, 1, EditArgs { follow_up: Some("2000-01-01".into()), ..Default::default() }).unwrap();
+        assert_eq!(db::load(&path).unwrap().tasks[0].follow_up.unwrap().to_string(), "2000-01-01");
+        assert!(edit(&path, 1, EditArgs { follow_up: Some("someday".into()), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn agent_actor_cannot_set_delegate() {
+        let (_dir, path) = setup();
+        db::create_person(&path, "Dana", None).unwrap();
+        add(&path, plain("T")).unwrap();
+        let err = edit_as(&path, 1, delegate_edit("Dana"), Actor::Agent, false).unwrap_err();
+        assert!(err.1.contains("only a human"), "{}", err.1);
+        assert_eq!(db::load(&path).unwrap().tasks[0].delegate, None);
+    }
+
+    #[test]
+    fn services_cannot_be_delegated() {
+        let (_dir, path) = setup();
+        db::create_person(&path, "Dana", None).unwrap();
+        add(&path, plain("T")).unwrap();
+        edit(&path, 1, EditArgs { due: Some("2099-01-01".into()), recur: Some("weekly".into()), service: Some(true), ..Default::default() }).unwrap();
+        assert!(edit(&path, 1, delegate_edit("Dana")).is_err());
+        // And a delegated task cannot become a service.
+        add(&path, AddArgs { delegate: Some("Dana".into()), ..plain("U") }).unwrap();
+        assert!(edit(&path, 2, EditArgs { due: Some("2099-01-01".into()), recur: Some("weekly".into()), service: Some(true), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn quadrant_set_and_cleared_via_edit() {
+        let (_dir, path) = setup();
+        add(&path, AddArgs { quadrant: Some("urgent".into()), ..plain("T") }).unwrap();
+        assert_eq!(db::load(&path).unwrap().tasks[0].quadrant, Some(crate::task::Quadrant::Urgent));
+        edit(&path, 1, EditArgs { quadrant: Some("urgent-important".into()), ..Default::default() }).unwrap();
+        assert_eq!(db::load(&path).unwrap().tasks[0].quadrant, Some(crate::task::Quadrant::UrgentImportant));
+        assert!(edit(&path, 1, EditArgs { quadrant: Some("soon".into()), ..Default::default() }).is_err());
+        edit(&path, 1, EditArgs { quadrant: Some("".into()), ..Default::default() }).unwrap();
+        assert_eq!(db::load(&path).unwrap().tasks[0].quadrant, None);
+    }
+
+    #[test]
+    fn people_commands_and_removal_guard() {
+        use crate::cli::PeopleCommand as P;
+        let (_dir, path) = setup();
+        people(&path, P::Add { name: "Dana".into(), description: Some("Designer".into()) }).unwrap();
+        assert!(people(&path, P::Add { name: "dana".into(), description: None }).is_err());
+        assert!(people(&path, P::List { json: false }).unwrap().contains("Dana"));
+        let json: serde_json::Value = serde_json::from_str(&people(&path, P::List { json: true }).unwrap()).unwrap();
+        assert_eq!(json[0]["description"], "Designer");
+        add(&path, AddArgs { delegate: Some("Dana".into()), ..plain("T") }).unwrap();
+        let err = people(&path, P::Rm { name: "Dana".into() }).unwrap_err();
+        assert!(err.1.contains("open delegated"), "{}", err.1);
+        people(&path, P::Edit { name: "Dana".into(), rename: Some("Danielle".into()), description: None }).unwrap();
+        assert_eq!(db::load(&path).unwrap().tasks[0].delegate.as_deref(), Some("Danielle"));
+        done(&path, 1).unwrap();
+        people(&path, P::Rm { name: "danielle".into() }).unwrap();
+        assert_eq!(people(&path, P::List { json: false }).unwrap(), "No people.");
+    }
+
+    #[test]
+    fn list_filters_by_delegate() {
+        let (_dir, path) = setup();
+        db::create_person(&path, "Dana", None).unwrap();
+        add(&path, AddArgs { delegate: Some("Dana".into()), ..plain("Handed off") }).unwrap();
+        add(&path, plain("Mine")).unwrap();
+        let out = list(&path, ListArgs { delegate: Some("dana".into()), ..Default::default() }).unwrap();
+        assert!(out.contains("Handed off") && !out.contains("Mine"), "{out}");
     }
 }

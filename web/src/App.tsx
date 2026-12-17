@@ -5,10 +5,12 @@ import './layout.css';
 import { Search, PanelRightClose, PanelRightOpen, ChevronLeft, ChevronUp, ChevronDown, Plus } from 'lucide-react';
 import { Button } from './components/Button';
 import { NewTaskForm } from './components/NewTaskForm';
-import { fetchTask, fetchTasks, fetchAgents, fetchNames, fetchProjectDetails, updateProject, createName, deleteName, addTask, editTask, markDone, reopenTask, deleteTask, fetchTaskNotes, createTaskNote, openNote, saveNote, unlinkTaskNote, fetchTaskThread, postTaskThread } from './api';
+import { fetchTask, fetchTasks, fetchAgents, fetchPeople, createPerson, updatePerson, deletePerson, fetchNames, fetchProjectDetails, updateProject, createName, deleteName, addTask, editTask, markDone, reopenTask, deleteTask, fetchTaskNotes, createTaskNote, openNote, saveNote, unlinkTaskNote, fetchTaskThread, postTaskThread } from './api';
 import type { NameKind } from './api';
 import { AgentEditor } from './components/AgentEditor';
 import { ServicesView } from './components/ServicesView';
+import { DelegatedView } from './components/DelegatedView';
+import { PeopleEditor } from './components/PeopleEditor';
 import { fetchServices } from './api';
 import { SettingsDialog } from './components/SettingsDialog';
 import { TaskDetail } from './components/TaskDetail';
@@ -22,7 +24,7 @@ import { FilterPills } from './components/FilterPills';
 import { NextQueue } from './components/NextQueue';
 import { StatusStrip, MobileStatusBar } from './components/StatusStrip';
 import { COL } from './styles';
-import type { Task, AgentProfile, Note, Service, Thread, ThreadSendKind, Project, ProjectPatch } from './types';
+import type { Task, AgentProfile, Note, Service, Thread, ThreadSendKind, Project, ProjectPatch, Person } from './types';
 import { indexProjects } from './projects';
 import { ProjectDot } from './components/ProjectDot';
 import { startOfToday } from './dueWindow';
@@ -114,6 +116,9 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentProfile | null>(null);
   const [servicesOpen, setServicesOpen] = useState(false);
+  const [people, setPeople] = useState<Person[]>([]);
+  const [delegatedOpen, setDelegatedOpen] = useState(false);
+  const [peopleOpen, setPeopleOpen] = useState(false);
   const [services, setServices] = useState<Service[]>([]);
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -174,8 +179,9 @@ export default function App() {
       fetchServices()
         .then(setServices)
         .catch(() => {});
-      Promise.all([fetchTasks(), fetchAgents(), fetchNames('projects'), fetchNames('tags'), fetchProjectDetails()])
-        .then(([t, a, p, tg, pd]) => {
+      Promise.all([fetchTasks(), fetchAgents(), fetchNames('projects'), fetchNames('tags'), fetchProjectDetails(), fetchPeople()])
+        .then(([t, a, p, tg, pd, ppl]) => {
+          setPeople(ppl);
           setTasks(t);
           setAllProjects(p);
           setProjectList(pd);
@@ -313,6 +319,12 @@ export default function App() {
     } catch (e) {
       setError(String(e));
     }
+  }
+
+  /** People handlers reject with the server's message so the editor can show it; the list is refetched after each. */
+  async function handlePeople(change: () => Promise<unknown>) {
+    await change();
+    setPeople(await fetchPeople());
   }
 
   /** Refetches project names and metadata (archiving moves a project in or out of the names list). */
@@ -736,6 +748,8 @@ export default function App() {
           ]
         : []),
       cmd('Open Services', '', () => setServicesOpen(true)),
+      cmd('Open Delegated', '', () => setDelegatedOpen(true)),
+      cmd('Manage people', '', () => setPeopleOpen(true)),
       cmd('Settings', '', () => setSettingsOpen(true)),
       ...(view === 'all' ? [cmd(rightOpen ? 'Close inspector' : 'Open inspector', rightOpen ? 'Esc' : '', () => setRightOpen((v) => !v))] : []),
     ];
@@ -756,6 +770,7 @@ export default function App() {
     task: selected,
     today,
     agentOptions,
+    people: people.map((p) => p.name),
     thread,
     allProjects,
     allTags,
@@ -781,6 +796,7 @@ export default function App() {
     services: serviceStatus,
     onEditAgent: (name: string) => setEditingAgent(agents.find((a) => a.name === name) ?? null),
     onOpenServices: () => setServicesOpen(true),
+    onOpenDelegated: () => setDelegatedOpen(true),
     onOpenSettings: () => setSettingsOpen(true),
   };
   // Tasks that still need an agent or a date open with their details unfolded, so they can be fixed in place.
@@ -995,6 +1011,25 @@ export default function App() {
 
         {servicesOpen && <ServicesView mobile agents={agents} onClose={() => setServicesOpen(false)} />}
 
+        {delegatedOpen && (
+          <DelegatedView
+            tasks={tasks}
+            today={today}
+            onSelect={(id) => { const t = tasks.find((x) => x.id === id); setDelegatedOpen(false); if (t) pickFromPalette(t); }}
+            onManagePeople={() => setPeopleOpen(true)}
+            onClose={() => setDelegatedOpen(false)}
+          />
+        )}
+        {peopleOpen && (
+          <PeopleEditor
+            people={people}
+            onCreate={(p) => handlePeople(() => createPerson(p))}
+            onUpdate={(name, patch) => handlePeople(() => updatePerson(name, patch))}
+            onDelete={(name) => handlePeople(() => deletePerson(name))}
+            onClose={() => setPeopleOpen(false)}
+          />
+        )}
+
         {settingsOpen && (
           <SettingsDialog
             settings={settings}
@@ -1173,6 +1208,25 @@ export default function App() {
       )}
 
       {servicesOpen && <ServicesView agents={agents} onClose={() => setServicesOpen(false)} />}
+
+      {delegatedOpen && (
+        <DelegatedView
+          tasks={tasks}
+          today={today}
+          onSelect={(id) => { const t = tasks.find((x) => x.id === id); setDelegatedOpen(false); if (t) pickFromPalette(t); }}
+          onManagePeople={() => setPeopleOpen(true)}
+          onClose={() => setDelegatedOpen(false)}
+        />
+      )}
+      {peopleOpen && (
+        <PeopleEditor
+          people={people}
+          onCreate={(p) => handlePeople(() => createPerson(p))}
+          onUpdate={(name, patch) => handlePeople(() => updatePerson(name, patch))}
+          onDelete={(name) => handlePeople(() => deletePerson(name))}
+          onClose={() => setPeopleOpen(false)}
+        />
+      )}
 
       {settingsOpen && (
         <SettingsDialog

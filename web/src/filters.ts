@@ -36,8 +36,9 @@ export function isRecurring(t: Task): boolean {
   return t.status === 'open' && !!t.recurrence;
 }
 
-/** Open work only a human can move: unassigned, human-assigned, awaiting review, or blocked on input. */
+/** Open work only a human can move (and that is not delegated): unassigned, human-assigned, awaiting review, or blocked on input. */
 export function needsHumanAction(t: Task): boolean {
+  if (t.delegate) return false; // handed to a person: it lives in the Delegated view, not in Next
   return t.status === 'open' && (!t.agent || t.agent.toLowerCase() === 'human' || t.work_status === 'waiting-for-review' || t.work_status === 'needs-input');
 }
 
@@ -58,17 +59,19 @@ export function countForFilter(tasks: Task[], today: Date, filter: DueFilter): n
   return tasks.filter((t) => matchesFilter(t, today, filter)).length;
 }
 
-export type GroupBy = 'agent' | 'project' | 'priority' | 'work_status' | 'none';
+export type GroupBy = 'agent' | 'project' | 'priority' | 'quadrant' | 'work_status' | 'none';
 
 export const GROUP_BY_OPTIONS: { value: GroupBy; label: string }[] = [
   { value: 'agent', label: 'Agent' },
   { value: 'project', label: 'Project' },
   { value: 'priority', label: 'Priority' },
+  { value: 'quadrant', label: 'Quadrant' },
   { value: 'work_status', label: 'Work status' },
   { value: 'none', label: 'None' },
 ];
 
 const PRIORITY_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+const QUADRANT_ORDER: Record<string, number> = { 'urgent-important': 0, important: 1, urgent: 2, neither: 3 };
 
 function groupKey(task: Task, groupBy: GroupBy): string {
   switch (groupBy) {
@@ -78,6 +81,8 @@ function groupKey(task: Task, groupBy: GroupBy): string {
       return task.project ?? 'no project';
     case 'priority':
       return task.priority;
+    case 'quadrant':
+      return task.quadrant ?? 'no quadrant';
     case 'work_status':
       return task.work_status ?? 'no status';
     case 'none':
@@ -134,6 +139,9 @@ export function groupTasks(tasks: Task[], groupBy: GroupBy, compare: (a: Task, b
   }
   if (groupBy === 'priority') {
     return new Map([...groups.entries()].sort((a, b) => (PRIORITY_ORDER[a[0]] ?? 99) - (PRIORITY_ORDER[b[0]] ?? 99)));
+  }
+  if (groupBy === 'quadrant') {
+    return new Map([...groups.entries()].sort((a, b) => (QUADRANT_ORDER[a[0]] ?? 99) - (QUADRANT_ORDER[b[0]] ?? 99)));
   }
   return groups;
 }

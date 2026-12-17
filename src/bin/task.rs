@@ -269,18 +269,18 @@ fn run(cli: Cli) -> Result<(), (i32, String)> {
             }
         }
 
-        Some(Command::Add { title, priority, due, project, tags, agent, description, instructions }) => {
-            let msg = task::commands::add(&path, task::commands::AddArgs {
-                title, priority, due, project, tags, agent, description, instructions,
-            })?;
+        Some(Command::Add { title, priority, due, project, tags, agent, description, instructions, quadrant, delegate, follow_up }) => {
+            let msg = task::commands::add_as(&path, task::commands::AddArgs {
+                title, priority, due, project, tags, agent, description, instructions, quadrant, delegate, follow_up,
+            }, task::commands::cli_actor())?;
             println!("{}", msg);
             Ok(())
         }
 
-        Some(Command::List { status, agent, project, tag, due_before, services }) => {
+        Some(Command::List { status, agent, project, tag, due_before, delegate, services }) => {
             let agent = agent.or_else(task::agent::env_agent);
             let msg = task::commands::list(&path, task::commands::ListArgs {
-                status, agent, project, tag, due_before, services,
+                status, agent, project, tag, due_before, delegate, services,
             })?;
             println!("{}", msg);
             Ok(())
@@ -336,10 +336,10 @@ fn run(cli: Cli) -> Result<(), (i32, String)> {
             Ok(())
         }
 
-        Some(Command::Edit { id, title, priority, due, project, tags, agent, description, instructions, effort, work_status, recur, service, no_service, force }) => {
+        Some(Command::Edit { id, title, priority, due, project, tags, agent, description, instructions, effort, work_status, recur, service, no_service, quadrant, delegate, follow_up, force }) => {
             let service = if service { Some(true) } else if no_service { Some(false) } else { None };
             let msg = task::commands::edit_as(&path, id, task::commands::EditArgs {
-                title, priority, due, project, tags, agent, description, instructions, effort, work_status, recur, service,
+                title, priority, due, project, tags, agent, description, instructions, effort, work_status, recur, service, quadrant, delegate, follow_up,
             }, task::commands::cli_actor(), force)?;
             println!("{}", msg);
             Ok(())
@@ -366,6 +366,11 @@ fn run(cli: Cli) -> Result<(), (i32, String)> {
 
         Some(Command::Rm { id }) => {
             println!("{}", task::commands::rm(&path, id)?);
+            Ok(())
+        }
+
+        Some(Command::People { subcommand }) => {
+            println!("{}", task::commands::people(&path, subcommand)?);
             Ok(())
         }
 

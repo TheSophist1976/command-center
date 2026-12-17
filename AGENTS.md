@@ -54,6 +54,8 @@ The profile whose directory is the longest prefix of your current working direct
 
 **Tasks with no `agent` field** are unassigned — do not work on these unless explicitly instructed.
 
+**Delegated tasks** have a `delegate` (a person) instead of an `agent`: the human handed them to someone else. They never appear in `task next`, and you must not work them. Only the human delegates (`--delegate` is refused when `TASK_AGENT` is set).
+
 ---
 
 ## Reading Your Instructions
@@ -172,6 +174,13 @@ task edit <id> --recur weekly
 ```
 
 Valid formats: `daily`, `weekly`, `monthly`, `yearly` (every occurrence); `daily:N`, `weekly:N`, `monthly:N`, `yearly:N` (every N); `weekly:DAY` (e.g. `weekly:fri`); `weekly:N:DAY` (every N weeks on DAY); `monthly:N:DAY` (the Nth DAY of the month, e.g. `monthly:2:mon` for the 2nd Monday). `DAY` is a 3-letter abbreviation (`mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun`).
+
+### Quadrant and delegation
+
+- `quadrant` places a task on the Eisenhower matrix. Valid values: `urgent-important`, `important`, `urgent`, `neither`. It is set by the human and sits alongside `priority` (it does not replace it). `--quadrant ""` clears it.
+- `delegate` is a person from the people list; `follow_up` is when the human wants to check back with them (`YYYY-MM-DD` or a weekday). `delegate` and `agent` are exclusive: setting one clears the other, and clearing `delegate` (`--delegate ""`) also clears `follow_up`. A `follow_up` needs a delegate, and services cannot be delegated.
+- `task people list --json` shows each person's `name` and `description` (who they are and what can be delegated to them); `task next --json` includes the same list under `people`. **You may read it to suggest delegating a task** — post that suggestion on the task's thread; do not set `delegate` yourself.
+- The human manages people with `task people add <name> --description "..."`, `task people edit <name> [--rename ...] [--description ...]` and `task people rm <name>` (refused while open tasks are delegated to them). `task list --delegate <name>` lists a person's tasks.
 
 ### Reporting your progress
 

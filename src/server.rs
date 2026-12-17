@@ -184,6 +184,7 @@ async fn add_service(
         agent: req.agent.filter(|a| !a.is_empty()),
         description: req.description,
         instructions: req.instructions,
+        ..Default::default()
     };
     let _guard = state.write_lock.lock().await;
     let msg = crate::commands::service_add(&state.db_path, args, &req.recurrence, today).map_err(cli_error)?;
@@ -249,6 +250,9 @@ pub struct AddTaskRequest {
     pub agent: Option<String>,
     pub description: Option<String>,
     pub instructions: Option<String>,
+    pub quadrant: Option<String>,
+    pub delegate: Option<String>,
+    pub follow_up: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -281,12 +285,14 @@ async fn add_task(
         .map_err(|e| app_error(StatusCode::BAD_REQUEST, e))?;
 
     let _guard = state.write_lock.lock().await;
+    // Read before the write transaction opens: a second connection would block on its lock.
+    let people = db::list_people(&state.db_path).map_err(|e| app_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let mut task_file = db::begin(&state.db_path)
         .map_err(|e| app_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let id = task_file.next_id;
     task_file.next_id += 1;
-    let new_task = Task {
+    let mut new_task = Task {
         id,
         title: req.title,
         status: Status::Open,
@@ -302,8 +308,12 @@ async fn add_task(
         notes: Vec::new(),
         agent: req.agent,
         effort: None,
-        work_status: None, kind: Default::default(), paused: false,
+        work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
     };
+    crate::commands::apply_assignment(
+        &mut new_task, &people, Actor::Human, None, req.quadrant.as_deref(), req.delegate.as_deref(), req.follow_up.as_deref(), today,
+    )
+    .map_err(|e| app_error(StatusCode::BAD_REQUEST, e))?;
     task_file.tasks.push(new_task.clone());
     task_file.commit().map_err(|e| app_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(new_task))
@@ -324,6 +334,10 @@ pub struct EditTaskRequest {
     pub recurrence: Option<String>,
     /// "service" converts the task to a service, "task" turns it back.
     pub kind: Option<String>,
+    /// `""` clears the quadrant, the delegate, or the follow-up date.
+    pub quadrant: Option<String>,
+    pub delegate: Option<String>,
+    pub follow_up: Option<String>,
 }
 
 async fn edit_task(
@@ -392,6 +406,7 @@ async fn edit_task(
     let tags = req.tags.as_deref().map(|s| parse_csv(Some(s)));
 
     let _guard = state.write_lock.lock().await;
+    let people = db::list_people(&state.db_path).map_err(|e| app_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let mut task_file = db::begin(&state.db_path)
         .map_err(|e| app_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
@@ -421,9 +436,10 @@ async fn edit_task(
         if let Some(tg) = tags {
             t.tags = tg;
         }
-        if let Some(a) = req.agent {
-            t.agent = if a.is_empty() { None } else { Some(a) };
-        }
+        crate::commands::apply_assignment(
+            t, &people, Actor::Human, req.agent.as_deref(), req.quadrant.as_deref(), req.delegate.as_deref(), req.follow_up.as_deref(), today,
+        )
+        .map_err(|e| app_error(StatusCode::BAD_REQUEST, e))?;
         if let Some(d) = req.description {
             t.description = Some(d);
         }
@@ -659,6 +675,53 @@ async fn create_tag(State(state): State<Arc<AppState>>, Json(req): Json<NameRequ
 
 async fn delete_tag(State(state): State<Arc<AppState>>, AxumPath(name): AxumPath<String>) -> Result<StatusCode, ApiError> {
     delete_registry(&state, db::Registry::Tag, &name).await
+}
+
+#[derive(Deserialize)]
+pub struct PersonRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+
+fn person_error(e: String) -> ApiError {
+    if e.contains("already exists") || e.contains("open delegated") {
+        app_error(StatusCode::CONFLICT, e)
+    } else if e.starts_with("Name must") {
+        app_error(StatusCode::BAD_REQUEST, e)
+    } else {
+        app_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+    }
+}
+
+async fn list_people(State(state): State<Arc<AppState>>) -> Result<Json<Vec<db::Person>>, ApiError> {
+    db::list_people(&state.db_path).map(Json).map_err(person_error)
+}
+
+async fn create_person(State(state): State<Arc<AppState>>, Json(req): Json<PersonRequest>) -> Result<Json<db::Person>, ApiError> {
+    let _guard = state.write_lock.lock().await;
+    db::create_person(&state.db_path, req.name.as_deref().unwrap_or(""), req.description.as_deref())
+        .map(Json)
+        .map_err(person_error)
+}
+
+async fn patch_person(
+    State(state): State<Arc<AppState>>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<PersonRequest>,
+) -> Result<Json<db::Person>, ApiError> {
+    let _guard = state.write_lock.lock().await;
+    match db::update_person(&state.db_path, &name, req.name.as_deref(), req.description.as_deref()).map_err(person_error)? {
+        Some(p) => Ok(Json(p)),
+        None => Err(app_error(StatusCode::NOT_FOUND, format!("\"{}\" not found", name))),
+    }
+}
+
+async fn delete_person(State(state): State<Arc<AppState>>, AxumPath(name): AxumPath<String>) -> Result<StatusCode, ApiError> {
+    let _guard = state.write_lock.lock().await;
+    match db::delete_person(&state.db_path, &name).map_err(person_error)? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(app_error(StatusCode::NOT_FOUND, format!("\"{}\" not found", name))),
+    }
 }
 
 async fn list_agents() -> Json<Vec<AgentProfile>> {
@@ -1233,6 +1296,8 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/services/:id/runs", get(list_service_runs))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/:name", get(get_project).patch(patch_project).delete(delete_project))
+        .route("/api/people", get(list_people).post(create_person))
+        .route("/api/people/:name", axum::routing::patch(patch_person).delete(delete_person))
         .route("/api/tags", get(list_tags).post(create_tag))
         .route("/api/tags/:name", axum::routing::delete(delete_tag))
         .route("/api/tasks/:id/done", axum::routing::post(done_task))
@@ -1332,6 +1397,98 @@ mod tests {
     async fn body_json(response: axum::response::Response) -> serde_json::Value {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn sender(app: axum::Router) -> impl Fn(&str, &str, Option<&str>) -> tower::util::Oneshot<axum::Router, Request<Body>> {
+        move |method: &str, uri: &str, body: Option<&str>| {
+            let mut req = Request::builder().method(method).uri(uri).header("host", "127.0.0.1:3000");
+            let body = match body {
+                Some(b) => { req = req.header("content-type", "application/json"); Body::from(b.to_string()) }
+                None => Body::empty(),
+            };
+            app.clone().oneshot(req.body(body).unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn people_api_crud() {
+        let (_dir, state) = make_state();
+        let send = sender(router(state));
+        let r = send("POST", "/api/people", Some(r#"{"name":"Dana","description":"Designer"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await["name"], "Dana");
+        let r = send("POST", "/api/people", Some(r#"{"name":"dana"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let r = send("POST", "/api/people", Some(r#"{"name":" "}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = send("GET", "/api/people", None).await.unwrap();
+        assert_eq!(body_json(r).await, serde_json::json!([{"name":"Dana","description":"Designer"}]));
+        let r = send("PATCH", "/api/people/dana", Some(r#"{"name":"Danielle","description":""}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await, serde_json::json!({"name":"Danielle"}));
+        let r = send("PATCH", "/api/people/Nobody", Some(r#"{"description":"x"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = send("DELETE", "/api/people/Danielle", None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        let r = send("DELETE", "/api/people/Danielle", None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_person_with_open_delegation_is_409() {
+        let (_dir, state) = make_state();
+        let send = sender(router(state));
+        send("POST", "/api/people", Some(r#"{"name":"Dana"}"#)).await.unwrap();
+        let r = send("POST", "/api/tasks", Some(r#"{"title":"T","delegate":"dana"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await["delegate"], "Dana");
+        let r = send("DELETE", "/api/people/Dana", None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        send("POST", "/api/tasks/1/done", None).await.unwrap();
+        let r = send("DELETE", "/api/people/Dana", None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn edit_task_delegate_unknown_person_is_400() {
+        let (_dir, state) = make_state();
+        let send = sender(router(state));
+        send("POST", "/api/tasks", Some(r#"{"title":"T"}"#)).await.unwrap();
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"delegate":"Zed"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"follow_up":"2099-01-01"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"quadrant":"soon"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn edit_task_sets_quadrant_delegate_and_follow_up() {
+        let (_dir, state) = make_state();
+        let send = sender(router(state));
+        send("POST", "/api/people", Some(r#"{"name":"Dana"}"#)).await.unwrap();
+        send("POST", "/api/tasks", Some(r#"{"title":"T","agent":"bot"}"#)).await.unwrap();
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"quadrant":"urgent-important","delegate":"DANA","follow_up":"2099-01-05"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!((v["quadrant"].as_str(), v["delegate"].as_str(), v["follow_up"].as_str()), (Some("urgent-important"), Some("Dana"), Some("2099-01-05")));
+        assert!(v.get("agent").is_none(), "{v}");
+        // Assigning an agent takes the task back from the person.
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"agent":"bot"}"#)).await.unwrap();
+        let v = body_json(r).await;
+        assert_eq!(v["agent"], "bot");
+        assert!(v.get("delegate").is_none() && v.get("follow_up").is_none(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn edit_task_clearing_delegate_clears_follow_up() {
+        let (_dir, state) = make_state();
+        let send = sender(router(state));
+        send("POST", "/api/people", Some(r#"{"name":"Dana"}"#)).await.unwrap();
+        send("POST", "/api/tasks", Some(r#"{"title":"T","delegate":"Dana","follow_up":"2099-01-05"}"#)).await.unwrap();
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"delegate":""}"#)).await.unwrap();
+        let v = body_json(r).await;
+        assert!(v.get("delegate").is_none() && v.get("follow_up").is_none(), "{v}");
     }
 
     #[tokio::test]
@@ -1444,7 +1601,7 @@ mod tests {
                 notes: Vec::new(),
                 agent: None,
                 effort: None,
-                work_status: None, kind: Default::default(), paused: false,
+                work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -1467,7 +1624,7 @@ mod tests {
             let t1 = crate::task::Task {
                 id: 1, title: "Open".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             };
             let mut t2 = t1.clone();
             t2.id = 2; t2.title = "Done".to_string(); t2.status = Status::Done;
@@ -1493,7 +1650,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 7, title: "Found me".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -1847,7 +2004,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "Original".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -1881,7 +2038,7 @@ mod tests {
                 id: 1, title: "Has a due date".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: chrono::NaiveDate::from_ymd_opt(2026, 1, 5), project: None, recurrence: None,
-                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -1930,7 +2087,7 @@ mod tests {
                 due_date: chrono::NaiveDate::from_ymd_opt(2030, 1, 1), project: None,
                 recurrence: Some(crate::task::Recurrence::from_str("daily").unwrap()), notes: Vec::new(),
                 agent: Some("bot".to_string()), effort: None, work_status: None,
-                kind: crate::task::TaskKind::Service, paused: false,
+                kind: crate::task::TaskKind::Service, paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -1960,7 +2117,7 @@ mod tests {
                 id: 1, title: "Nightly sync".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: Some("bot".to_string()),
-                effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false,
+                effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2008,7 +2165,7 @@ mod tests {
                 id: 1, title: "Has an agent".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(),
-                agent: Some("bot".to_string()), effort: None, work_status: None, kind: Default::default(), paused: false,
+                agent: Some("bot".to_string()), effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2040,7 +2197,7 @@ mod tests {
                 id: 1, title: "Track me".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None,
-                work_status: None, kind: Default::default(), paused: false,
+                work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2077,7 +2234,7 @@ mod tests {
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: Some(days_from_today(10)), project: None, recurrence: None,
                 notes: Vec::new(), agent: Some("bot".to_string()), effort: None,
-                work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false,
+                work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2144,7 +2301,7 @@ mod tests {
                 id: 1, title: "T".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None,
-                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2174,7 +2331,7 @@ mod tests {
                 id: 1, title: "No project here".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None,
-                work_status: None, kind: Default::default(), paused: false,
+                work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2207,7 +2364,7 @@ mod tests {
                 id: 1, title: "Track me".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None,
-                work_status: None, kind: Default::default(), paused: false,
+                work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2237,7 +2394,7 @@ mod tests {
                 id: 1, title: "Track me".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None,
-                work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false,
+                work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2270,7 +2427,7 @@ mod tests {
                 id: 1, title: "Recur me".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None,
-                work_status: None, kind: Default::default(), paused: false,
+                work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2302,7 +2459,7 @@ mod tests {
                 id: 1, title: "Recur me".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None,
-                work_status: None, kind: Default::default(), paused: false,
+                work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2333,7 +2490,7 @@ mod tests {
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None,
                 recurrence: Some(crate::task::Recurrence::from_str("weekly").unwrap()),
-                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2384,7 +2541,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "Finish me".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2416,7 +2573,7 @@ mod tests {
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: chrono::NaiveDate::from_ymd_opt(2026, 1, 5), project: None,
                 recurrence: Some(crate::task::Recurrence::from_str("weekly").unwrap()),
-                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2449,7 +2606,7 @@ mod tests {
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: chrono::NaiveDate::from_ymd_opt(2026, 1, 5), project: None,
                 recurrence: Some(crate::task::Recurrence::from_str("weekly").unwrap()),
-                notes: Vec::new(), agent: Some("bot".to_string()), effort: None, work_status: None, kind: Default::default(), paused: false,
+                notes: Vec::new(), agent: Some("bot".to_string()), effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2480,7 +2637,7 @@ mod tests {
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: chrono::NaiveDate::from_ymd_opt(2026, 1, 5), project: None,
                 recurrence: Some(crate::task::Recurrence::from_str("weekly").unwrap()),
-                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2528,7 +2685,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "Reopen me".to_string(), status: Status::Done, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2557,7 +2714,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "Doomed".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2627,7 +2784,7 @@ mod tests {
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None,
                 notes: vec!["oldest".to_string(), "newest".to_string(), "middle".to_string()],
-                agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2672,7 +2829,7 @@ mod tests {
             tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
             due_date: None, project: None, recurrence: None,
             notes: vec!["linked".to_string()],
-            agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+            agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         });
         db::save(&state.db_path, &tf).unwrap();
 
@@ -2784,7 +2941,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "Has notes".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: vec!["real-note".to_string()], agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: vec!["real-note".to_string()], agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2811,7 +2968,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "Has no thread yet".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2839,7 +2996,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "No question yet".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2885,7 +3042,7 @@ mod tests {
                 id: 1, title: "Needs input".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: vec!["task-1-question".to_string()],
-                agent: Some("bot".to_string()), effort: None, work_status: Some(crate::task::WorkStatus::NeedsInput), kind: Default::default(), paused: false,
+                agent: Some("bot".to_string()), effort: None, work_status: Some(crate::task::WorkStatus::NeedsInput), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -2924,7 +3081,7 @@ mod tests {
             id: 1, title: "Blocked".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
             tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
             due_date: None, project: None, recurrence: None, notes: vec!["task-1-question".to_string()],
-            agent: Some("bot".to_string()), effort: None, work_status: Some(crate::task::WorkStatus::NeedsInput), kind: Default::default(), paused: false,
+            agent: Some("bot".to_string()), effort: None, work_status: Some(crate::task::WorkStatus::NeedsInput), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 
@@ -2996,7 +3153,7 @@ mod tests {
                 id: 1, title: "Waiting on review".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
                 due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: Some("bot".to_string()),
-                effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false,
+                effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -3033,7 +3190,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "Multi-round".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -3083,7 +3240,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "T".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }
@@ -3136,7 +3293,7 @@ mod tests {
             id: 1, title: "T".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
             tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
             due_date: None, project: None, recurrence: None, notes: vec!["result".to_string()], agent: Some("bot".to_string()),
-            effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false,
+            effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 
@@ -3165,7 +3322,7 @@ mod tests {
             tf.tasks.push(crate::task::Task {
                 id: 1, title: "T".to_string(), status: Status::Open, priority: crate::task::Priority::Medium,
                 tags: Vec::new(), created: chrono::Utc::now(), updated: None, description: None, instructions: None,
-                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false,
+                due_date: None, project: None, recurrence: None, notes: Vec::new(), agent: None, effort: None, work_status: Some(crate::task::WorkStatus::WaitingForReview), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
             });
             db::save(&state.db_path, &tf).unwrap();
         }

@@ -13,14 +13,20 @@ import { NotesSection } from './NotesSection';
 import { ConvertToService } from './ConvertToService';
 import { PriorityBadge, StatusPill } from './Badges';
 import { sectionLabelStyle } from '../styles';
+import { projectMoveChanges } from '../projects';
 import { statusFor } from '../mockAgentStatus';
-import { WORK_STATUS_COLOR, WORK_STATUS_LABEL, dueLabelLong, timestampLabel } from '../taskFormat';
+import { QUADRANT_LABEL, WORK_STATUS_COLOR, WORK_STATUS_LABEL, dueLabelLong, timestampLabel } from '../taskFormat';
 
 const PRIORITY_OPTIONS = [
   { value: 'critical', label: 'Critical' },
   { value: 'high', label: 'High' },
   { value: 'medium', label: 'Medium' },
   { value: 'low', label: 'Low' },
+];
+
+const QUADRANT_OPTIONS = [
+  { value: '', label: 'None' },
+  ...(Object.entries(QUADRANT_LABEL) as [string, string][]).map(([value, label]) => ({ value, label })),
 ];
 
 const EFFORT_OPTIONS = [
@@ -61,6 +67,8 @@ interface TaskDetailProps {
   actions?: ReactNode;
   onClose?: () => void;
   agentOptions: { value: string; label: string }[];
+  /** Names of the people tasks can be delegated to. */
+  people?: string[];
   thread: Thread | null;
   notes: Note[];
   onEdit: (changes: Parameters<typeof editTask>[1]) => void;
@@ -98,7 +106,7 @@ interface TaskDetailProps {
  * short fields, then notes.
  */
 export function TaskDetail({
-  task, today, mobile, showId = true, actions, onClose, agentOptions, thread, notes,
+  task, today, mobile, showId = true, actions, onClose, agentOptions, people = [], thread, notes,
   onEdit, allProjects, allTags, onCreateProject, onCreateTag, onDeleteProject, onDeleteTag, projectMeta, onUpdateProject, onSendThread, onApprove, onCreateNote, onOpenNote, onSaveNote, onUnlinkNote, onConvertToService,
   compact, detailsOpen, conversationMaxHeight,
 }: TaskDetailProps) {
@@ -130,6 +138,41 @@ export function TaskDetail({
       node: <AgentPicker id="field-agent" value={task.agent ?? ''} options={agentOptions} onSave={(v) => onEdit({ agent: v })} />,
     },
     {
+      label: 'Quadrant',
+      node: (
+        <AgentPicker
+          id="field-quadrant"
+          value={task.quadrant ?? ''}
+          options={QUADRANT_OPTIONS}
+          onSave={(v) => onEdit({ quadrant: v })}
+        />
+      ),
+    },
+    {
+      label: 'Delegate',
+      node: (
+        <AgentPicker
+          id="field-delegate"
+          value={task.delegate ?? ''}
+          options={[{ value: '', label: 'Not delegated' }, ...people.map((p) => ({ value: p, label: p }))]}
+          onSave={(v) => onEdit({ delegate: v })}
+        />
+      ),
+    },
+    ...(task.delegate
+      ? [{
+          label: 'Follow up',
+          node: (
+            <DatePicker
+              id="field-follow-up"
+              value={task.follow_up ?? ''}
+              onSave={(v) => onEdit({ follow_up: v })}
+              display={<span style={ellipsis}>{task.follow_up ?? placeholder('Not set')}</span>}
+            />
+          ),
+        }]
+      : []),
+    {
       label: 'Project',
       node: (
         <ProjectPicker
@@ -138,8 +181,7 @@ export function TaskDetail({
           projects={allProjects}
           // Moving an unassigned task into a project hands it to the project's default agent; an agent already set is kept.
           onSave={(v) => {
-            const defaultAgent = projectMeta?.get(v.toLowerCase())?.default_agent;
-            onEdit(!task.agent && defaultAgent ? { project: v, agent: defaultAgent } : { project: v });
+            onEdit(projectMoveChanges(task, v, projectMeta?.get(v.toLowerCase())?.default_agent));
           }}
           onCreateProject={onCreateProject}
           onDeleteProject={onDeleteProject}

@@ -13,6 +13,8 @@ interface StatusProps {
   services: ServiceSummary;
   onEditAgent: (name: string) => void;
   onOpenServices: () => void;
+  /** Opens the Delegated view; the section is hidden when not given. */
+  onOpenDelegated?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -21,7 +23,7 @@ function Dot({ color, pulse }: { color: string; pulse?: boolean }) {
 }
 
 /** What the strip summarises, in full: each agent and what it is doing, failing services, then settings and updates. */
-function StatusPanel({ activity, services, onEditAgent, onOpenServices, onOpenSettings, touch, onDone }: StatusProps & { touch?: boolean; onDone: () => void }) {
+function StatusPanel({ activity, services, onEditAgent, onOpenServices, onOpenDelegated, onOpenSettings, touch, onDone }: StatusProps & { touch?: boolean; onDone: () => void }) {
   const row = { display: 'flex', alignItems: 'center', gap: 10, minHeight: touch ? 44 : 30, padding: '2px 0', width: '100%', background: 'none', border: 'none', color: 'inherit', font: 'inherit', textAlign: 'left' as const };
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: touch ? '4px 20px calc(16px + env(safe-area-inset-bottom, 0px))' : '14px 16px 12px' }}>
@@ -55,6 +57,14 @@ function StatusPanel({ activity, services, onEditAgent, onOpenServices, onOpenSe
           Open Services…
         </button>
       </div>
+      {onOpenDelegated && (
+        <div>
+          <div style={{ ...sectionLabelStyle, marginBottom: 4 }}>Delegated</div>
+          <button type="button" style={{ ...row, cursor: 'pointer', color: 'var(--accent)', fontSize: 13 }} onClick={() => { onDone(); onOpenDelegated(); }}>
+            Open Delegated…
+          </button>
+        </div>
+      )}
       <div style={{ margin: touch ? '0 -2px' : '0 -2px' }}>
         <SettingsFooter touch={touch} onOpenSettings={() => { onDone(); onOpenSettings(); }} />
       </div>

@@ -20,6 +20,12 @@ describe('bandOf', () => {
     expect(bandOf(makeTask({ agent: 'Human' }))).toBe('triage');
   });
 
+  it('keeps a delegated open task out of Next entirely', () => {
+    expect(bandOf(makeTask({ agent: undefined, delegate: 'Dana' }))).toBeNull();
+    expect(bandOf(makeTask({ agent: undefined, delegate: 'Dana', work_status: 'waiting-for-review' }))).toBeNull();
+    expect(needsHumanAction(makeTask({ agent: undefined, delegate: 'Dana' }))).toBe(false);
+  });
+
   it('puts agent-owned work in progress under Agents working', () => {
     expect(bandOf(makeTask({ work_status: 'in-progress' }))).toBe('working');
     expect(bandOf(makeTask({ work_status: 'changes-requested' }))).toBe('working');

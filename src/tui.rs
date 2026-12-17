@@ -1845,7 +1845,10 @@ fn handle_agent_picker(app: &mut App, key: KeyCode) -> Result<(), String> {
                     if item == "(clear)" {
                         app.task_file.tasks[task_idx].agent = None;
                     } else {
+                        // An agent and a delegate are exclusive: assigning an agent takes the task back.
                         app.task_file.tasks[task_idx].agent = Some(item.clone());
+                        app.task_file.tasks[task_idx].delegate = None;
+                        app.task_file.tasks[task_idx].follow_up = None;
                     }
                     app.task_file.tasks[task_idx].updated = Some(chrono::Utc::now());
                     app.save()?;
@@ -1969,7 +1972,7 @@ fn handle_input(app: &mut App, key: KeyCode, action: InputAction) -> Result<(), 
                                 effort: None,
                                 work_status: None,
                                 kind: Default::default(),
-                                paused: false,
+                                paused: false, quadrant: None, delegate: None, follow_up: None,
                             });
                             app.save()?;
                             app.clamp_selection();
@@ -3803,7 +3806,7 @@ mod tests {
             effort: None,
             work_status: None,
             kind: Default::default(),
-            paused: false,
+            paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 
@@ -4673,7 +4676,7 @@ mod tests {
             effort: None,
             work_status: None,
             kind: Default::default(),
-            paused: false,
+            paused: false, quadrant: None, delegate: None, follow_up: None,
         };
         make_app_with_tmpfile(vec![task])
     }
@@ -4872,7 +4875,7 @@ mod tests {
             effort: None,
             work_status: None,
             kind: Default::default(),
-            paused: false,
+            paused: false, quadrant: None, delegate: None, follow_up: None,
         };
         let mut app = make_app_with_tasks(vec![task]);
         // Due view starts with None

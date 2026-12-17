@@ -4,7 +4,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use std::str::FromStr;
 use std::fs;
 
-use crate::task::{Effort, Priority, ProjectStatus, Recurrence, Status, Task, TaskFile, TaskKind, WorkStatus};
+use crate::task::{Effort, Priority, Quadrant, ProjectStatus, Recurrence, Status, Task, TaskFile, TaskKind, WorkStatus};
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS tasks (
@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS projects (
 );
 CREATE TABLE IF NOT EXISTS tags (
     name TEXT PRIMARY KEY COLLATE NOCASE
+);
+CREATE TABLE IF NOT EXISTS people (
+    name        TEXT PRIMARY KEY COLLATE NOCASE,
+    description TEXT
 );
 ";
 
@@ -120,6 +124,12 @@ fn open_conn(path: &Path) -> Result<Connection, String> {
     conn.execute("ALTER TABLE tasks ADD COLUMN kind TEXT", [])
         .ok();
     conn.execute("ALTER TABLE tasks ADD COLUMN paused INTEGER", [])
+        .ok();
+    conn.execute("ALTER TABLE tasks ADD COLUMN quadrant TEXT", [])
+        .ok();
+    conn.execute("ALTER TABLE tasks ADD COLUMN delegate TEXT", [])
+        .ok();
+    conn.execute("ALTER TABLE tasks ADD COLUMN follow_up TEXT", [])
         .ok();
     for col in [
         "description TEXT",
@@ -203,6 +213,9 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<Task> {
     let instructions: Option<String> = row.get(15)?;
     let kind_s: Option<String> = row.get(16)?;
     let paused: Option<i64> = row.get(17)?;
+    let quadrant_s: Option<String> = row.get(18)?;
+    let delegate: Option<String> = row.get(19)?;
+    let follow_up_s: Option<String> = row.get(20)?;
 
     Ok(Task {
         id,
@@ -227,13 +240,16 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<Task> {
         work_status: work_status_s.and_then(|s| WorkStatus::from_str(&s).ok()),
         kind: kind_s.and_then(|s| TaskKind::from_str(&s).ok()).unwrap_or_default(),
         paused: paused.unwrap_or(0) != 0,
+        quadrant: quadrant_s.and_then(|s| Quadrant::from_str(&s).ok()),
+        delegate,
+        follow_up: follow_up_s.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
     })
 }
 
 fn insert_task_row(conn: &Connection, t: &Task) -> Result<(), String> {
     conn.execute(
-        "INSERT INTO tasks (id, title, status, priority, tags, created, updated, description, due_date, project, recurrence, notes, agent, effort, work_status, instructions, kind, paused)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        "INSERT INTO tasks (id, title, status, priority, tags, created, updated, description, due_date, project, recurrence, notes, agent, effort, work_status, instructions, kind, paused, quadrant, delegate, follow_up)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             t.id,
             t.title,
@@ -253,6 +269,9 @@ fn insert_task_row(conn: &Connection, t: &Task) -> Result<(), String> {
             t.instructions,
             t.is_service().then(|| t.kind.to_string()),
             t.paused.then_some(1i64),
+            t.quadrant.map(|q| q.to_string()),
+            t.delegate,
+            t.follow_up.map(|d| d.format("%Y-%m-%d").to_string()),
         ],
     )
     .map_err(|e| format!("Failed to insert task {}: {}", t.id, e))?;
@@ -286,7 +305,7 @@ fn migrate_from_markdown(db_path: &Path, conn: &mut Connection) -> Result<(), St
 
 fn load_from_conn(conn: &Connection) -> Result<TaskFile, String> {
     let mut stmt = conn
-        .prepare("SELECT id, title, status, priority, tags, created, updated, description, due_date, project, recurrence, notes, agent, effort, work_status, instructions, kind, paused FROM tasks ORDER BY id")
+        .prepare("SELECT id, title, status, priority, tags, created, updated, description, due_date, project, recurrence, notes, agent, effort, work_status, instructions, kind, paused, quadrant, delegate, follow_up FROM tasks ORDER BY id")
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
     let rows = stmt
         .query_map([], row_to_task)
@@ -585,6 +604,127 @@ pub fn delete_name(path: &Path, registry: Registry, name: &str) -> Result<bool, 
     if !existed {
         return Ok(false); // dropping the transaction rolls it back
     }
+    txn.commit()?;
+    Ok(true)
+}
+
+/// A person tasks can be delegated to. `description` tells agents who they are
+/// and what can be handed to them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Person {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+fn row_to_person(row: &rusqlite::Row) -> rusqlite::Result<Person> {
+    Ok(Person { name: row.get(0)?, description: row.get(1)? })
+}
+
+fn read_person(conn: &Connection, name: &str) -> Result<Option<Person>, String> {
+    conn.query_row("SELECT name, description FROM people WHERE name = ?1", params![name.trim()], row_to_person)
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(format!("Failed to read person: {}", e)),
+        })
+}
+
+/// All people, alphabetical (case-insensitive).
+pub fn list_people(path: &Path) -> Result<Vec<Person>, String> {
+    let conn = open_migrated(path)?;
+    let mut stmt = conn
+        .prepare("SELECT name, description FROM people ORDER BY name COLLATE NOCASE")
+        .map_err(|e| format!("Failed to prepare query: {}", e))?;
+    let rows = stmt.query_map([], row_to_person).map_err(|e| format!("Failed to query people: {}", e))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| format!("Failed to read people: {}", e))
+}
+
+/// The person called `name` (any case), with their stored spelling.
+pub fn get_person(path: &Path, name: &str) -> Result<Option<Person>, String> {
+    read_person(&open_migrated(path)?, name)
+}
+
+fn clean_person_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Name must not be empty".to_string());
+    }
+    Ok(name.to_string())
+}
+
+pub fn create_person(path: &Path, name: &str, description: Option<&str>) -> Result<Person, String> {
+    let name = clean_person_name(name)?;
+    let description = description.map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
+    let conn = open_migrated(path)?;
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Failed to lock {}: {}", path.display(), e))?;
+    let result = (|| {
+        if read_person(&conn, &name)?.is_some() {
+            return Err(format!("Person '{}' already exists", name));
+        }
+        conn.execute("INSERT INTO people (name, description) VALUES (?1, ?2)", params![name, description])
+            .map_err(|e| format!("Failed to create person: {}", e))?;
+        let next = read_version(&conn)? + 1;
+        conn.execute_batch(&format!("PRAGMA user_version = {}", next))
+            .map_err(|e| format!("Failed to bump data version: {}", e))?;
+        Ok(Person { name, description })
+    })();
+    finish(&conn, result)
+}
+
+/// Renames and/or re-describes a person (an empty description clears it). A rename
+/// rewrites `delegate` on their tasks. `None` if no such person.
+pub fn update_person(path: &Path, name: &str, new_name: Option<&str>, description: Option<&str>) -> Result<Option<Person>, String> {
+    let mut txn = begin(path)?;
+    let Some(existing) = read_person(&txn.conn, name)? else {
+        return Ok(None);
+    };
+    let new_name = match new_name {
+        Some(n) => clean_person_name(n)?,
+        None => existing.name.clone(),
+    };
+    if !new_name.eq_ignore_ascii_case(&existing.name) && read_person(&txn.conn, &new_name)?.is_some() {
+        return Err(format!("Person '{}' already exists", new_name));
+    }
+    let description = match description {
+        Some(d) => Some(d.trim().to_string()).filter(|d| !d.is_empty()),
+        None => existing.description.clone(),
+    };
+    txn.conn
+        .execute(
+            "UPDATE people SET name = ?1, description = ?2 WHERE name = ?3",
+            params![new_name, description, existing.name],
+        )
+        .map_err(|e| format!("Failed to update person: {}", e))?;
+    for t in txn.task_file.tasks.iter_mut() {
+        if t.delegate.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&existing.name)) {
+            t.delegate = Some(new_name.clone());
+        }
+    }
+    txn.commit()?;
+    Ok(Some(Person { name: new_name, description }))
+}
+
+/// Deletes a person. Refused while an open task is delegated to them.
+/// Returns false if no such person.
+pub fn delete_person(path: &Path, name: &str) -> Result<bool, String> {
+    let txn = begin(path)?;
+    let Some(existing) = read_person(&txn.conn, name)? else {
+        return Ok(false);
+    };
+    let open = txn
+        .task_file
+        .tasks
+        .iter()
+        .filter(|t| t.status == Status::Open && t.delegate.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&existing.name)))
+        .count();
+    if open > 0 {
+        return Err(format!("{} has {} open delegated task(s); take them back or reassign them first", existing.name, open));
+    }
+    txn.conn
+        .execute("DELETE FROM people WHERE name = ?1", params![existing.name])
+        .map_err(|e| format!("Failed to delete person: {}", e))?;
     txn.commit()?;
     Ok(true)
 }
@@ -984,6 +1124,103 @@ mod tests {
         assert_eq!(version(&path).unwrap(), before + 2);
     }
 
+    #[test]
+    fn quadrant_delegate_follow_up_roundtrip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let mut t = sample_task(1, "Hand off");
+        t.quadrant = Some(crate::task::Quadrant::UrgentImportant);
+        t.delegate = Some("Dana".to_string());
+        t.follow_up = Some(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap());
+        let mut tf = TaskFile::new();
+        tf.tasks.push(t.clone());
+        save(&path, &tf).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tasks[0].quadrant, t.quadrant);
+        assert_eq!(loaded.tasks[0].delegate, t.delegate);
+        assert_eq!(loaded.tasks[0].follow_up, t.follow_up);
+    }
+
+    #[test]
+    fn migration_adds_quadrant_delegate_follow_up_columns() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, updated TEXT, description TEXT, due_date TEXT,
+                    project TEXT, recurrence TEXT, notes TEXT NOT NULL DEFAULT '', agent TEXT, effort TEXT);
+                 INSERT INTO tasks (id, title, status, priority, tags, created) VALUES (1, 'Old', 'open', 'medium', '', '2026-01-01T00:00:00+00:00');",
+            )
+            .unwrap();
+        }
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tasks[0].quadrant, None);
+        assert_eq!(loaded.tasks[0].delegate, None);
+        assert_eq!(loaded.tasks[0].follow_up, None);
+    }
+
+    #[test]
+    fn people_crud_is_case_insensitive() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let dana = create_person(&path, "Dana", Some("Designer; can take mockups")).unwrap();
+        assert_eq!(dana.name, "Dana");
+        assert!(create_person(&path, "dana", None).is_err());
+        assert!(create_person(&path, "  ", None).is_err());
+        let got = get_person(&path, "DANA").unwrap().unwrap();
+        assert_eq!(got.name, "Dana");
+        assert_eq!(got.description.as_deref(), Some("Designer; can take mockups"));
+        create_person(&path, "alex", None).unwrap();
+        let names: Vec<String> = list_people(&path).unwrap().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, vec!["alex", "Dana"]);
+        let upd = update_person(&path, "dana", None, Some("")).unwrap().unwrap();
+        assert_eq!(upd.description, None);
+        assert!(update_person(&path, "nobody", None, None).unwrap().is_none());
+        assert!(delete_person(&path, "ALEX").unwrap());
+        assert!(!delete_person(&path, "alex").unwrap());
+    }
+
+    #[test]
+    fn renaming_a_person_rewrites_delegate() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        create_person(&path, "Dana", None).unwrap();
+        let mut t = sample_task(1, "Hand off");
+        t.delegate = Some("Dana".to_string());
+        let mut tf = TaskFile::new();
+        tf.tasks.push(t);
+        save(&path, &tf).unwrap();
+        let p = update_person(&path, "Dana", Some("Danielle"), None).unwrap().unwrap();
+        assert_eq!(p.name, "Danielle");
+        assert_eq!(load(&path).unwrap().tasks[0].delegate.as_deref(), Some("Danielle"));
+        create_person(&path, "Sam", None).unwrap();
+        assert!(update_person(&path, "Sam", Some("danielle"), None).is_err());
+    }
+
+    #[test]
+    fn deleting_a_person_with_open_delegated_task_is_refused_but_done_task_is_not() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        create_person(&path, "Dana", None).unwrap();
+        let mut open = sample_task(1, "Open");
+        open.delegate = Some("dana".to_string());
+        let mut done = sample_task(2, "Done");
+        done.status = Status::Done;
+        done.delegate = Some("Dana".to_string());
+        let mut tf = TaskFile::new();
+        tf.tasks.push(open);
+        tf.tasks.push(done);
+        save(&path, &tf).unwrap();
+        let err = delete_person(&path, "Dana").unwrap_err();
+        assert!(err.contains("open delegated"), "{err}");
+        let mut tf = load(&path).unwrap();
+        tf.tasks[0].status = Status::Done;
+        save(&path, &tf).unwrap();
+        assert!(delete_person(&path, "Dana").unwrap());
+    }
+
     fn sample_task(id: u32, title: &str) -> Task {
         Task {
             id,
@@ -1001,7 +1238,7 @@ mod tests {
             notes: vec![],
             agent: None,
             effort: None,
-            work_status: None, kind: Default::default(), paused: false,
+            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 
@@ -1115,7 +1352,7 @@ mod tests {
             notes: vec!["note-a".to_string(), "note-b".to_string()],
             agent: Some("command-center".to_string()),
             effort: Some(Effort::Medium),
-            work_status: Some(WorkStatus::InProgress), kind: Default::default(), paused: false,
+            work_status: Some(WorkStatus::InProgress), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         });
         save(&path, &tf).unwrap();
 
