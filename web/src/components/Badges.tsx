@@ -11,7 +11,10 @@ const QUADRANT_COLOR: Record<Quadrant, string> = {
 };
 
 /** Where the task sits on the Eisenhower matrix. */
-export function QuadrantBadge({ quadrant }: { quadrant: Quadrant }) {
+const QUADRANT_SHORT: Record<Quadrant, string> = { 'urgent-important': 'U+I', important: 'I', urgent: 'U', neither: '—' };
+
+/** `compact` is a two-or-three character chip for table rows; the full label stays in the tooltip. */
+export function QuadrantBadge({ quadrant, compact }: { quadrant: Quadrant; compact?: boolean }) {
   return (
     <span
       title={QUADRANT_LABEL[quadrant]}
@@ -20,7 +23,7 @@ export function QuadrantBadge({ quadrant }: { quadrant: Quadrant }) {
         padding: '1px 6px', borderRadius: 3, border: `1px solid ${QUADRANT_COLOR[quadrant]}`, color: QUADRANT_COLOR[quadrant],
       }}
     >
-      {QUADRANT_LABEL[quadrant]}
+      {compact ? QUADRANT_SHORT[quadrant] : QUADRANT_LABEL[quadrant]}
     </span>
   );
 }

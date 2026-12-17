@@ -58,13 +58,15 @@ export function TaskRow({ task: t, today, selected, onSelect, onToggleDone }: Ta
       }}>
         {t.agent ?? (t.delegate ? `→ ${t.delegate}` : '—')}
       </span>
-      <span style={{
-        flex: 1, minWidth: 0, fontSize: 14.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-        textDecoration: done ? 'line-through' : 'none', color: done ? 'var(--fg-4)' : 'var(--fg-1)',
-      }}>
-        {t.title}
+      <span style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span style={{
+          minWidth: 0, fontSize: 14.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+          textDecoration: done ? 'line-through' : 'none', color: done ? 'var(--fg-4)' : 'var(--fg-1)',
+        }}>
+          {t.title}
+        </span>
+        {t.quadrant && <QuadrantBadge quadrant={t.quadrant} compact />}
       </span>
-      {t.quadrant && <QuadrantBadge quadrant={t.quadrant} />}
       <span
         title={t.due_date ?? 'No due date'}
         style={{
