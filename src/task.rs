@@ -495,6 +495,9 @@ impl Task {
             if self.due_date.is_none() {
                 return Err(format!("Task {} is a service and must have a due date (--due)", self.id));
             }
+            if self.delegate.is_some() {
+                return Err(format!("Task {} is a service and cannot be delegated", self.id));
+            }
         } else if self.work_status == Some(WorkStatus::Failing) {
             return Err("work status 'failing' is only valid on services".to_string());
         }

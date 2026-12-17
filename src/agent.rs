@@ -203,13 +203,14 @@ pub fn entry_json(e: &QueueEntry) -> Value {
 
 /// The whole work queue for `agent`: its standing instructions and memory plus the
 /// tasks to work, ready to hand to any harness.
-pub fn queue_json(agent: &str, notes_dir: &Path, tasks: &[&Task], limit: Option<usize>) -> Value {
+pub fn queue_json(agent: &str, notes_dir: &Path, tasks: &[&Task], people: &[crate::db::Person], limit: Option<usize>) -> Value {
     let entries: Vec<Value> =
         tasks.iter().take(limit.unwrap_or(usize::MAX)).map(|t| entry_json(&queue_entry(t, notes_dir))).collect();
     json!({
         "agent": agent,
         "instructions": read_instructions(notes_dir, agent),
         "memory": read_memory(notes_dir, agent),
+        "people": people,
         "tasks": entries,
     })
 }
@@ -409,7 +410,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let tasks = vec![task(1, "Bot"), task(2, "Bot")];
         let refs: Vec<&Task> = tasks.iter().collect();
-        let v = queue_json("Bot", dir.path(), &refs, Some(1));
+        let v = queue_json("Bot", dir.path(), &refs, &[], Some(1));
         assert_eq!(v["agent"], "Bot");
         assert!(v["instructions"].is_null() && v["memory"].is_null());
         assert_eq!(v["tasks"].as_array().unwrap().len(), 1);
@@ -420,5 +421,22 @@ mod tests {
         assert!(first["review_thread"].is_null() && first["question"].is_null());
         assert_eq!(first["unread"], false);
         assert_eq!(first["notes"], json!([]));
+    }
+    #[test]
+    fn queue_json_includes_people() {
+        let dir = tempdir().unwrap();
+        let people = vec![crate::db::Person { name: "Dana".into(), description: Some("Designer".into()) }];
+        let v = queue_json("Bot", dir.path(), &[], &people, None);
+        assert_eq!(v["people"][0]["name"], "Dana");
+        assert_eq!(v["people"][0]["description"], "Designer");
+    }
+
+    #[test]
+    fn delegated_task_is_never_eligible() {
+        let mut t = task(1, "Bot");
+        t.agent = None;
+        t.delegate = Some("Dana".to_string());
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        assert!(eligible(&[t], "Bot", today).is_empty());
     }
 }

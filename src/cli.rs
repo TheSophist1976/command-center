@@ -51,6 +51,12 @@ pub enum Command {
         subcommand: NoteCommand,
     },
 
+    /// Manage the people tasks can be delegated to
+    People {
+        #[command(subcommand)]
+        subcommand: PeopleCommand,
+    },
+
     /// Manage projects and their metadata
     Project {
         #[command(subcommand)]
@@ -117,6 +123,18 @@ pub enum Command {
         /// Task instructions (what an agent or person should do), separate from the description
         #[arg(long)]
         instructions: Option<String>,
+
+        /// Eisenhower quadrant: urgent-important, important, urgent, neither
+        #[arg(long)]
+        quadrant: Option<String>,
+
+        /// Delegate the task to a person from `task people` (instead of an agent)
+        #[arg(long)]
+        delegate: Option<String>,
+
+        /// When to follow up with the delegate (YYYY-MM-DD or a weekday)
+        #[arg(long)]
+        follow_up: Option<String>,
     },
 
     /// List tasks
@@ -140,6 +158,10 @@ pub enum Command {
         /// Only show tasks due on or before this date (YYYY-MM-DD)
         #[arg(long)]
         due_before: Option<String>,
+
+        /// Filter by the person a task is delegated to, ignoring case
+        #[arg(long)]
+        delegate: Option<String>,
 
         /// List services instead of tasks (services are hidden otherwise)
         #[arg(long)]
@@ -197,6 +219,18 @@ pub enum Command {
         /// Turn a service back into a normal task
         #[arg(long)]
         no_service: bool,
+
+        /// Eisenhower quadrant: urgent-important, important, urgent, neither ("" clears)
+        #[arg(long)]
+        quadrant: Option<String>,
+
+        /// Delegate to a person from `task people` ("" takes the task back)
+        #[arg(long)]
+        delegate: Option<String>,
+
+        /// When to follow up with the delegate (YYYY-MM-DD or a weekday; "" clears)
+        #[arg(long)]
+        follow_up: Option<String>,
 
         /// Skip the state transition rules (human only; never sets agent-only states)
         #[arg(long)]
@@ -501,6 +535,41 @@ pub enum NoteCommand {
     Unlink {
         /// Task ID to unlink
         task_id: u32,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PeopleCommand {
+    /// List people and what can be delegated to them
+    List {
+        /// Print people as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Add a person
+    Add {
+        name: String,
+
+        /// Who they are and what can be delegated to them (agents read this)
+        #[arg(long)]
+        description: Option<String>,
+    },
+
+    /// Rename a person or change their description ("" clears it)
+    Edit {
+        name: String,
+
+        #[arg(long)]
+        rename: Option<String>,
+
+        #[arg(long)]
+        description: Option<String>,
+    },
+
+    /// Remove a person (refused while open tasks are delegated to them)
+    Rm {
+        name: String,
     },
 }
 

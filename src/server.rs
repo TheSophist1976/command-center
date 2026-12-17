@@ -184,6 +184,7 @@ async fn add_service(
         agent: req.agent.filter(|a| !a.is_empty()),
         description: req.description,
         instructions: req.instructions,
+        ..Default::default()
     };
     let _guard = state.write_lock.lock().await;
     let msg = crate::commands::service_add(&state.db_path, args, &req.recurrence, today).map_err(cli_error)?;
