@@ -71,7 +71,7 @@ pub struct EditArgs {
 /// only a human may touch delegation; the delegate must be in `people` (stored in the
 /// person's own spelling); `delegate` and `agent` are exclusive and setting one clears the
 /// other; clearing the delegate clears the follow-up; a follow-up needs a delegate.
-fn apply_assignment(
+pub(crate) fn apply_assignment(
     t: &mut Task,
     people: &[db::Person],
     actor: Actor,
@@ -93,7 +93,7 @@ fn apply_assignment(
         return Err("a task is assigned to an agent or delegated to a person, not both".to_string());
     }
     if let Some(a) = agent {
-        t.agent = Some(a.to_string());
+        t.agent = new_agent.map(str::to_string);
         if new_agent.is_some() {
             t.delegate = None;
             t.follow_up = None;
