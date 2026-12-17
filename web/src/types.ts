@@ -1,6 +1,14 @@
 export type Priority = 'critical' | 'high' | 'medium' | 'low';
 export type Effort = 'high' | 'medium' | 'low';
 export type Status = 'open' | 'done';
+/** Eisenhower matrix placement. */
+export type Quadrant = 'urgent-important' | 'important' | 'urgent' | 'neither';
+
+/** A person tasks can be delegated to; `description` tells agents who they are and what can be handed over. */
+export interface Person {
+  name: string;
+  description?: string;
+}
 
 export interface Task {
   id: number;
@@ -17,6 +25,11 @@ export interface Task {
   recurrence?: string;
   notes?: string[];
   agent?: string;
+  quadrant?: Quadrant;
+  /** A person (from the people list) the task is handed to; exclusive with `agent`. */
+  delegate?: string;
+  /** `YYYY-MM-DD`: when to check back with the delegate. */
+  follow_up?: string;
   effort?: Effort;
   work_status?: 'todo' | 'in-progress' | 'waiting-for-review' | 'changes-requested' | 'needs-input' | 'complete' | 'failing';
   kind?: 'task' | 'service';

@@ -1,4 +1,4 @@
-import type { Task, AgentProfile, Note, VersionInfo, UpdateStatus, Service, ServiceRun, Thread, ThreadSendKind, Project, ProjectPatch } from './types';
+import type { Task, AgentProfile, Note, VersionInfo, UpdateStatus, Service, ServiceRun, Thread, ThreadSendKind, Project, ProjectPatch, Person } from './types';
 
 async function jsonOrThrow<T>(response: Response): Promise<T> {
   if (!response.ok) {
@@ -104,6 +104,40 @@ export async function updateProject(name: string, patch: ProjectPatch): Promise<
   );
 }
 
+export async function fetchPeople(): Promise<Person[]> {
+  return jsonOrThrow(await apiFetch('/api/people'));
+}
+
+export async function createPerson(person: Person): Promise<Person> {
+  return jsonOrThrow(
+    await apiFetch('/api/people', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(person),
+    }),
+  );
+}
+
+/** Changes a person; a new `name` renames them and updates their tasks. An empty description clears it. */
+export async function updatePerson(name: string, patch: { name?: string; description?: string }): Promise<Person> {
+  return jsonOrThrow(
+    await apiFetch(`/api/people/${encodeURIComponent(name)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  );
+}
+
+/** Rejects with the server's message while open tasks are still delegated to the person. */
+export async function deletePerson(name: string): Promise<void> {
+  const response = await apiFetch(`/api/people/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  if (!response.ok && response.status !== 204) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error ?? `Failed to remove ${name}`);
+  }
+}
+
 export async function fetchAgents(): Promise<AgentProfile[]> {
   return jsonOrThrow(await apiFetch('/api/agents'));
 }
@@ -145,6 +179,9 @@ export async function addTask(input: {
   agent?: string;
   description?: string;
   instructions?: string;
+  quadrant?: string;
+  delegate?: string;
+  follow_up?: string;
 }): Promise<Task> {
   const task = await jsonOrThrow<Task>(
     await apiFetch('/api/tasks', {
@@ -157,7 +194,7 @@ export async function addTask(input: {
 }
 
 export async function editTask(id: number, changes: Partial<{
-  title: string; priority: string; due: string; project: string; tags: string; agent: string; description: string; instructions: string; effort: string; work_status: string; recurrence: string; kind: 'task' | 'service';
+  title: string; priority: string; due: string; project: string; tags: string; agent: string; description: string; instructions: string; effort: string; work_status: string; recurrence: string; kind: 'task' | 'service'; quadrant: string; delegate: string; follow_up: string;
 }>): Promise<Task> {
   const task = await jsonOrThrow<Task>(
     await apiFetch(`/api/tasks/${id}`, {

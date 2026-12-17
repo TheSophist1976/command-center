@@ -1,4 +1,4 @@
-import type { Task } from './types';
+import type { Quadrant, Task } from './types';
 import { isOverdue } from './dueWindow';
 
 export const WORK_STATUS_LABEL: Record<string, string> = {
@@ -17,6 +17,13 @@ export const WORK_STATUS_COLOR: Record<string, string> = {
   'changes-requested': 'var(--danger)',
   'needs-input': 'var(--danger)',
   'complete': 'var(--teal)',
+};
+
+export const QUADRANT_LABEL: Record<Quadrant, string> = {
+  'urgent-important': 'Urgent + important',
+  important: 'Important',
+  urgent: 'Urgent',
+  neither: 'Neither',
 };
 
 export const PRIORITY_COLOR: Record<string, string> = {

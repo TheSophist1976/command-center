@@ -2,7 +2,7 @@ import { AlertTriangle, CalendarOff, Repeat, UserX } from 'lucide-react';
 import type { Task } from '../types';
 import { isOverdue } from '../dueWindow';
 import { createdLabel, dueColor, dueLabel, timestampLabel } from '../taskFormat';
-import { DoneCheck, PriorityBadge, StatusPill } from './Badges';
+import { DoneCheck, PriorityBadge, QuadrantBadge, StatusPill } from './Badges';
 import { COL } from '../styles';
 
 interface TaskRowProps {
@@ -42,7 +42,7 @@ export function TaskRow({ task: t, today, selected, onSelect, onToggleDone }: Ta
         <PriorityBadge priority={t.priority} />
       </span>
       <span style={{ width: COL.flags, flex: 'none', display: 'flex', alignItems: 'center', gap: 6 }}>
-        {open && !t.agent && (
+        {open && !t.agent && !t.delegate && (
           <span title="Needs an agent" style={{ display: 'flex' }}><UserX size={14} color="var(--citrine)" /></span>
         )}
         {open && !t.due_date && (
@@ -53,10 +53,10 @@ export function TaskRow({ task: t, today, selected, onSelect, onToggleDone }: Ta
         {t.work_status && <StatusPill status={t.work_status} />}
       </span>
       <span style={{
-        width: COL.agent, flex: 'none', fontSize: 12.5, color: t.agent ? 'var(--fg-3)' : 'var(--fg-5)',
+        width: COL.agent, flex: 'none', fontSize: 12.5, color: t.agent || t.delegate ? 'var(--fg-3)' : 'var(--fg-5)',
         whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
       }}>
-        {t.agent ?? '—'}
+        {t.agent ?? (t.delegate ? `→ ${t.delegate}` : '—')}
       </span>
       <span style={{
         flex: 1, minWidth: 0, fontSize: 14.5, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
@@ -64,6 +64,7 @@ export function TaskRow({ task: t, today, selected, onSelect, onToggleDone }: Ta
       }}>
         {t.title}
       </span>
+      {t.quadrant && <QuadrantBadge quadrant={t.quadrant} />}
       <span
         title={t.due_date ?? 'No due date'}
         style={{

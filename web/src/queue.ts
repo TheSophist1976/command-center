@@ -29,7 +29,7 @@ export interface QueueSection {
  * "needs you" count is unchanged from before the bands existed.
  */
 export function bandOf(t: Task): Band | null {
-  if (t.status !== 'open') return null;
+  if (t.status !== 'open' || t.delegate) return null;
   if (t.work_status === 'waiting-for-review') return 'review';
   if (t.work_status === 'needs-input') return 'input';
   if (needsHumanAction(t)) return 'triage';

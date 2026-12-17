@@ -1,6 +1,29 @@
 import type { CSSProperties } from 'react';
-import { PRIORITY_COLOR, WORK_STATUS_COLOR, WORK_STATUS_LABEL } from '../taskFormat';
+import { PRIORITY_COLOR, QUADRANT_LABEL, WORK_STATUS_COLOR, WORK_STATUS_LABEL } from '../taskFormat';
 import { COL } from '../styles';
+import type { Quadrant } from '../types';
+
+const QUADRANT_COLOR: Record<Quadrant, string> = {
+  'urgent-important': 'var(--danger)',
+  important: 'var(--citrine)',
+  urgent: 'var(--cyan)',
+  neither: 'var(--fg-5)',
+};
+
+/** Where the task sits on the Eisenhower matrix. */
+export function QuadrantBadge({ quadrant }: { quadrant: Quadrant }) {
+  return (
+    <span
+      title={QUADRANT_LABEL[quadrant]}
+      style={{
+        flex: 'none', fontSize: 10, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em',
+        padding: '1px 6px', borderRadius: 3, border: `1px solid ${QUADRANT_COLOR[quadrant]}`, color: QUADRANT_COLOR[quadrant],
+      }}
+    >
+      {QUADRANT_LABEL[quadrant]}
+    </span>
+  );
+}
 
 /** Critical is a solid badge so it never reads as the same signal as overdue (red text). */
 export function PriorityBadge({ priority, size = 11 }: { priority: string; size?: number }) {

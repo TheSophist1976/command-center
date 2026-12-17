@@ -1,10 +1,11 @@
 import { vi } from 'vitest';
-import type { AgentProfile, Service, Task, Thread } from '../types';
+import type { AgentProfile, Person, Service, Task, Thread } from '../types';
 
 interface FakeApiOptions {
   tasks: Task[];
   agents?: AgentProfile[];
   services?: Service[];
+  people?: Person[];
 }
 
 export interface FakeApi {
@@ -38,7 +39,7 @@ function threadFor(task: Task): Thread {
  * actions mutate the in-memory tasks the way the real server would. Also stubs EventSource,
  * which jsdom lacks.
  */
-export function installFakeApi({ tasks, agents = [], services = [] }: FakeApiOptions): FakeApi {
+export function installFakeApi({ tasks, agents = [], services = [], people = [] }: FakeApiOptions): FakeApi {
   const api: FakeApi = { tasks: structuredClone(tasks), calls: [], posts: [], patches: [] };
   const find = (id: number) => api.tasks.find((t) => t.id === id)!;
 
@@ -55,6 +56,7 @@ export function installFakeApi({ tasks, agents = [], services = [] }: FakeApiOpt
 
     if (input === '/api/tasks' && method === 'GET') return json(api.tasks);
     if (input === '/api/agents') return json(agents);
+    if (input === '/api/people') return json(people);
     if (input === '/api/services') return json(services);
     if (input === '/api/projects' || input === '/api/tags' || input.startsWith('/api/projects?')) return json([]);
     if (input === '/api/version') return json({ current: '5.4.2', latest: null, update_available: false, update_supported: false });
