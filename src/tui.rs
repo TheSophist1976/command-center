@@ -1969,7 +1969,7 @@ fn handle_input(app: &mut App, key: KeyCode, action: InputAction) -> Result<(), 
                                 effort: None,
                                 work_status: None,
                                 kind: Default::default(),
-                                paused: false,
+                                paused: false, quadrant: None, delegate: None, follow_up: None,
                             });
                             app.save()?;
                             app.clamp_selection();
@@ -3803,7 +3803,7 @@ mod tests {
             effort: None,
             work_status: None,
             kind: Default::default(),
-            paused: false,
+            paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 
@@ -4673,7 +4673,7 @@ mod tests {
             effort: None,
             work_status: None,
             kind: Default::default(),
-            paused: false,
+            paused: false, quadrant: None, delegate: None, follow_up: None,
         };
         make_app_with_tmpfile(vec![task])
     }
@@ -4872,7 +4872,7 @@ mod tests {
             effort: None,
             work_status: None,
             kind: Default::default(),
-            paused: false,
+            paused: false, quadrant: None, delegate: None, follow_up: None,
         };
         let mut app = make_app_with_tasks(vec![task]);
         // Due view starts with None

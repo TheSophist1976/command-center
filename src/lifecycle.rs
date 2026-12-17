@@ -357,7 +357,7 @@ pub fn complete(tf: &mut TaskFile, id: u32, actor: Actor, today: NaiveDate) -> R
         effort: parent.effort,
         work_status: None,
         kind: TaskKind::Task,
-        paused: false,
+        paused: false, quadrant: None, delegate: None, follow_up: None,
     };
     tf.next_id += 1;
     tf.tasks.push(next.clone());
@@ -392,7 +392,7 @@ mod tests {
             effort: None,
             work_status: ws,
             kind: TaskKind::Task,
-            paused: false,
+            paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 

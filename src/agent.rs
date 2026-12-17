@@ -239,7 +239,7 @@ mod tests {
             notes: vec![],
             agent: Some(agent.to_string()),
             effort: None,
-            work_status: None, kind: Default::default(), paused: false,
+            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 

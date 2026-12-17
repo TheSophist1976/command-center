@@ -31,6 +31,40 @@ impl std::str::FromStr for Effort {
     }
 }
 
+/// Eisenhower matrix placement, set by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Quadrant {
+    UrgentImportant,
+    Important,
+    Urgent,
+    Neither,
+}
+
+impl std::fmt::Display for Quadrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Quadrant::UrgentImportant => write!(f, "urgent-important"),
+            Quadrant::Important => write!(f, "important"),
+            Quadrant::Urgent => write!(f, "urgent"),
+            Quadrant::Neither => write!(f, "neither"),
+        }
+    }
+}
+
+impl std::str::FromStr for Quadrant {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "urgent-important" => Ok(Quadrant::UrgentImportant),
+            "important" => Ok(Quadrant::Important),
+            "urgent" => Ok(Quadrant::Urgent),
+            "neither" => Ok(Quadrant::Neither),
+            _ => Err(format!("Invalid quadrant: '{}'. Valid values: urgent-important, important, urgent, neither", s)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkStatus {
@@ -436,6 +470,14 @@ pub struct Task {
     pub work_status: Option<WorkStatus>,
     pub kind: TaskKind,
     pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quadrant: Option<Quadrant>,
+    /// A person (from the people list) the task is handed to; exclusive with `agent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<String>,
+    /// When to check back with the delegate; only meaningful with `delegate`.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_option_date")]
+    pub follow_up: Option<NaiveDate>,
 }
 
 impl Task {
@@ -628,6 +670,26 @@ mod tests {
     use chrono::TimeZone;
     use std::str::FromStr;
 
+    #[test]
+    fn quadrant_parses_and_displays_all_four_values() {
+        for (s, q) in [
+            ("urgent-important", Quadrant::UrgentImportant),
+            ("important", Quadrant::Important),
+            ("urgent", Quadrant::Urgent),
+            ("neither", Quadrant::Neither),
+        ] {
+            assert_eq!(Quadrant::from_str(s).unwrap(), q);
+            assert_eq!(q.to_string(), s);
+        }
+        assert_eq!(Quadrant::from_str("Urgent-Important").unwrap(), Quadrant::UrgentImportant);
+    }
+
+    #[test]
+    fn quadrant_rejects_unknown() {
+        let err = Quadrant::from_str("soon").unwrap_err();
+        assert!(err.contains("urgent-important, important, urgent, neither"), "{err}");
+    }
+
     fn make_task(id: u32, title: &str) -> Task {
         Task {
             id,
@@ -644,7 +706,7 @@ mod tests {
             notes: vec![],
             agent: None,
             effort: None,
-            work_status: None, kind: Default::default(), paused: false,
+            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 

@@ -89,7 +89,7 @@ pub fn add(path: &Path, args: AddArgs) -> Result<String, (i32, String)> {
         notes: Vec::new(),
         agent,
         effort: None,
-        work_status: None, kind: Default::default(), paused: false,
+        work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
     });
     task_file.commit().map_err(|e| (1, e))?;
     Ok(format!("Created task {}: {}", id, args.title))
@@ -608,7 +608,7 @@ pub fn service_add(path: &Path, args: AddArgs, recur: &str, today: chrono::Naive
         effort: None,
         work_status: None,
         kind: crate::task::TaskKind::Service,
-        paused: false,
+        paused: false, quadrant: None, delegate: None, follow_up: None,
     });
     task_file.commit().map_err(|e| (1, e))?;
     Ok(format!("Created service {}: {} (next run {})", id, args.title, due_date))
@@ -739,7 +739,7 @@ mod tests {
             notes: Vec::new(),
             agent: Some(agent.to_string()),
             effort: None,
-            work_status: None, kind: Default::default(), paused: false,
+            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
         }
     }
 
