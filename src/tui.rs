@@ -1845,7 +1845,10 @@ fn handle_agent_picker(app: &mut App, key: KeyCode) -> Result<(), String> {
                     if item == "(clear)" {
                         app.task_file.tasks[task_idx].agent = None;
                     } else {
+                        // An agent and a delegate are exclusive: assigning an agent takes the task back.
                         app.task_file.tasks[task_idx].agent = Some(item.clone());
+                        app.task_file.tasks[task_idx].delegate = None;
+                        app.task_file.tasks[task_idx].follow_up = None;
                     }
                     app.task_file.tasks[task_idx].updated = Some(chrono::Utc::now());
                     app.save()?;

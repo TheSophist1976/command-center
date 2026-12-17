@@ -357,7 +357,12 @@ pub fn complete(tf: &mut TaskFile, id: u32, actor: Actor, today: NaiveDate) -> R
         effort: parent.effort,
         work_status: None,
         kind: TaskKind::Task,
-        paused: false, quadrant: None, delegate: None, follow_up: None,
+        paused: false,
+        quadrant: parent.quadrant,
+        // A recurring task stays with the person it was handed to; the follow-up date is
+        // for that one occurrence, so the next one starts without it.
+        delegate: parent.delegate.clone(),
+        follow_up: None,
     };
     tf.next_id += 1;
     tf.tasks.push(next.clone());
@@ -544,6 +549,23 @@ mod tests {
         assert_eq!(c.spawned.unwrap().id, 2);
         assert!(complete(&mut tf, 1, Human, today()).unwrap().already_done);
         assert_eq!(tf.tasks.len(), 2);
+    }
+
+    #[test]
+    fn recurring_completion_keeps_the_delegate_and_quadrant_but_not_the_follow_up() {
+        let mut tf = TaskFile::new();
+        let mut t = task(None, O, None);
+        t.recurrence = Some("weekly".parse::<Recurrence>().unwrap());
+        t.quadrant = Some(crate::task::Quadrant::Important);
+        t.delegate = Some("Dana".into());
+        t.follow_up = Some(NaiveDate::from_ymd_opt(2026, 10, 30).unwrap());
+        tf.tasks.push(t);
+        tf.next_id = 2;
+        let next = complete(&mut tf, 1, Human, today()).unwrap().spawned.unwrap();
+        assert_eq!(next.delegate.as_deref(), Some("Dana"));
+        assert_eq!(next.quadrant, Some(crate::task::Quadrant::Important));
+        assert_eq!(next.follow_up, None);
+        assert_eq!(next.agent, None);
     }
 
     #[test]

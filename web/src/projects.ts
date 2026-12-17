@@ -1,4 +1,4 @@
-import type { Project, ProjectStatus } from './types';
+import type { Project, ProjectStatus, Task } from './types';
 
 export const PROJECT_STATUSES: { value: ProjectStatus; label: string }[] = [
   { value: 'active', label: 'Active' },
@@ -29,4 +29,12 @@ export function projectCssColor(color?: string | null): string | undefined {
 /** Lowercase-name → project, matching how the server compares project names. */
 export function indexProjects(projects: Project[]): Map<string, Project> {
   return new Map(projects.map((p) => [p.name.toLowerCase(), p]));
+}
+
+/**
+ * What to send when a task moves into a project. An unassigned task goes to the project's default
+ * agent; a task that already has an agent keeps it, and a delegated task stays with its person.
+ */
+export function projectMoveChanges(task: Task, project: string, defaultAgent?: string | null): { project: string; agent?: string } {
+  return !task.agent && !task.delegate && defaultAgent ? { project, agent: defaultAgent } : { project };
 }

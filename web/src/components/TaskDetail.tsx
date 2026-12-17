@@ -13,6 +13,7 @@ import { NotesSection } from './NotesSection';
 import { ConvertToService } from './ConvertToService';
 import { PriorityBadge, StatusPill } from './Badges';
 import { sectionLabelStyle } from '../styles';
+import { projectMoveChanges } from '../projects';
 import { statusFor } from '../mockAgentStatus';
 import { QUADRANT_LABEL, WORK_STATUS_COLOR, WORK_STATUS_LABEL, dueLabelLong, timestampLabel } from '../taskFormat';
 
@@ -180,8 +181,7 @@ export function TaskDetail({
           projects={allProjects}
           // Moving an unassigned task into a project hands it to the project's default agent; an agent already set is kept.
           onSave={(v) => {
-            const defaultAgent = projectMeta?.get(v.toLowerCase())?.default_agent;
-            onEdit(!task.agent && defaultAgent ? { project: v, agent: defaultAgent } : { project: v });
+            onEdit(projectMoveChanges(task, v, projectMeta?.get(v.toLowerCase())?.default_agent));
           }}
           onCreateProject={onCreateProject}
           onDeleteProject={onDeleteProject}

@@ -148,6 +148,8 @@ pub fn eligible<'a>(tasks: &'a [Task], agent: &str, today: NaiveDate) -> Vec<&'a
         .filter(|t| t.status == Status::Open)
         .filter(|t| !(t.is_service() && t.paused))
         .filter(|t| t.agent.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(agent)))
+        // Handed to a person: never an agent's work, even if a writer left an agent on it too.
+        .filter(|t| t.delegate.is_none())
         .filter(|t| !matches!(t.work_status, Some(WorkStatus::WaitingForReview | WorkStatus::NeedsInput)))
         .filter(|t| t.recurrence.is_none() || t.due_date.is_none_or(|d| d <= today))
         .collect();
@@ -435,6 +437,16 @@ mod tests {
     fn delegated_task_is_never_eligible() {
         let mut t = task(1, "Bot");
         t.agent = None;
+        t.delegate = Some("Dana".to_string());
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        assert!(eligible(&[t], "Bot", today).is_empty());
+    }
+
+    #[test]
+    fn task_with_both_agent_and_delegate_is_not_eligible() {
+        // The two fields should be exclusive, but a writer that bypasses the rule (the TUI,
+        // an old client) must not make an agent work something handed to a person.
+        let mut t = task(1, "Bot");
         t.delegate = Some("Dana".to_string());
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         assert!(eligible(&[t], "Bot", today).is_empty());
