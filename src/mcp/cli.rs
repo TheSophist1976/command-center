@@ -48,7 +48,19 @@ fn now() -> i64 {
 pub fn check_public_url(url: Option<&str>) -> Result<String, String> {
     match url.map(str::trim) {
         None | Some("") => Err("not set".to_string()),
-        Some(u) if u.starts_with("https://") => Ok(u.trim_end_matches('/').to_string()),
+        Some(u) if u.starts_with("https://") => {
+            let rest = &u["https://".len()..];
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host = authority.rsplit('@').next().unwrap_or("");
+            let host = match host.rfind(':') {
+                Some(i) if !host.ends_with(']') => &host[..i],
+                _ => host,
+            };
+            if host.is_empty() {
+                return Err("has no host".to_string());
+            }
+            Ok(u.trim_end_matches('/').to_string())
+        }
         Some(_) => Err("must start with https://".to_string()),
     }
 }
@@ -148,6 +160,13 @@ mod tests {
         assert!(check_public_url(Some("http://a")).is_err());
         assert!(check_public_url(None).is_err());
         assert!(check_public_url(Some("  ")).is_err());
+    }
+
+    #[test]
+    fn public_url_must_have_a_host() {
+        for bad in ["https://", "https:///x", "https://:8443", "https://?q=1"] {
+            assert!(check_public_url(Some(bad)).is_err(), "{} should be rejected", bad);
+        }
     }
 
     #[test]

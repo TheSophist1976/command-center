@@ -840,6 +840,7 @@ async fn notification_returns_202_empty() {
     let r = raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)).await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     assert_eq!(r.body, "");
+    assert_eq!(r.headers["cache-control"], "no-store");
 }
 
 #[tokio::test]
@@ -876,6 +877,7 @@ async fn get_and_delete_mcp_are_405_with_allow_post() {
         let r = raw(listener(&st), mcp_req(m, "/mcp", Some(&tok), "")).await;
         assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{m}");
         assert_eq!(r.headers["allow"], "POST", "{m}");
+        assert_eq!(r.headers["cache-control"], "no-store", "{m}");
     }
 }
 
@@ -1031,4 +1033,29 @@ async fn end_to_end_over_a_real_socket_adds_a_task() {
 
     let file = task::db::load(&db_path).unwrap();
     assert!(file.tasks.iter().any(|t| t.title == "from the mcp socket"));
+}
+
+#[tokio::test]
+async fn unauthenticated_or_bad_token_add_task_is_401_and_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("mcp-auth.json");
+    Store::open(&store_path).set_passphrase(PASS).unwrap();
+    let app = app_state(&dir);
+    let db_path = app.db_path.clone();
+    let (_handle, addr) = task::mcp::serve_with(app, store_path, Some(PUBLIC.into()), 0).await.unwrap().expect("started");
+    let base = format!("http://{addr}");
+    let c = reqwest::Client::new();
+    let host = "omarchy.tail431c5d.ts.net:8443";
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"must not exist"}}}).to_string();
+    for auth in [None, Some("Bearer not-a-real-token")] {
+        let mut rb = c.post(format!("{base}/mcp")).header("host", host).header("content-type", "application/json").body(body.clone());
+        if let Some(a) = auth {
+            rb = rb.header("authorization", a);
+        }
+        assert_eq!(rb.send().await.unwrap().status(), 401, "{auth:?}");
+    }
+    if db_path.exists() {
+        let file = task::db::load(&db_path).unwrap();
+        assert!(!file.tasks.iter().any(|t| t.title == "must not exist"));
+    }
 }
