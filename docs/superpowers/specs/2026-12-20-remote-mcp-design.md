@@ -195,6 +195,14 @@ Confirmed:
 
 Unconfirmed:
 
+- **`Host` header through Tailscale Funnel**: it is unverified that Funnel
+  forwards the public `Host` header to the backend. The listener returns 403 for
+  any other `Host`, so if every request is 403 after setup this is the likely
+  cause. No `X-Forwarded-Host` handling is built.
+- **Consent redirect under CSP**: it is unverified in a real browser that the
+  post-approval redirect survives the consent page's CSP
+  `form-action 'self' https://claude.ai https://claude.com`. Complete consent
+  from Chrome and from Safari or a phone.
 - **Protocol versions for the MCP wire protocol**: the docs name the three
   authorization spec versions above but do not state which `protocolVersion`
   Claude sends in `initialize`. The built server echoes `2025-03-26`,
