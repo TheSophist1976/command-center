@@ -543,21 +543,35 @@ mod tests {
         assert_eq!(s.counts_at(now()), (0, 0));
     }
 
+    fn second_fd(d: &tempfile::TempDir) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(d.path().join("mcp-auth.lock"))
+            .unwrap()
+    }
+
     #[test]
-    fn revoke_between_load_and_save_of_another_handle_is_not_undone() {
+    fn exclusive_guard_blocks_other_fds_until_dropped() {
+        use std::fs::TryLockError;
         let (d, s) = store();
-        let path = d.path().join("mcp-auth.json");
-        let (_c, pair) = client_and_pair(&s);
-        let other = Store::open(&path);
-        let writer = std::thread::spawn(move || {
-            for _ in 0..30 {
-                let _ = other.record_failure(now());
-            }
-        });
-        s.revoke_all().unwrap();
-        writer.join().unwrap();
-        assert!(!s.verify_access(&pair.access_token));
-        assert_eq!(s.counts_at(now()), (0, 0));
+        let guard = s.lock(true).unwrap();
+        let other = second_fd(&d);
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(matches!(other.try_lock_shared(), Err(TryLockError::WouldBlock)));
+        drop(guard);
+        assert!(other.try_lock().is_ok());
+    }
+
+    #[test]
+    fn shared_guard_allows_readers_but_blocks_writers() {
+        use std::fs::TryLockError;
+        let (d, s) = store();
+        let _guard = s.lock(false).unwrap();
+        let other = second_fd(&d);
+        assert!(other.try_lock_shared().is_ok());
+        other.unlock().unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
     }
 
     #[test]
