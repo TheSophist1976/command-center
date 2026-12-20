@@ -1362,13 +1362,26 @@ pub async fn serve(db_path: PathBuf) -> Result<(), String> {
         }
     };
 
-    let app = router_embedded(AppState {
+    let state = AppState {
         notes_dir,
         db_path,
         write_lock: Arc::new(tokio::sync::Mutex::new(())),
         change_tx,
         update: Arc::new(crate::update_state::UpdateState::from_env()),
-    });
+    };
+    // Held for the lifetime of the process. Shares this AppState (and its write lock) with the web UI;
+    // a failure here never stops the web UI.
+    let _mcp = match crate::mcp::store::Store::default_path() {
+        Ok(store_path) => crate::mcp::serve_if_configured(state.clone(), store_path).await.unwrap_or_else(|e| {
+            eprintln!("task serve: remote MCP listener not started: {}", e);
+            None
+        }),
+        Err(e) => {
+            eprintln!("task serve: remote MCP listener not started: {}", e);
+            None
+        }
+    };
+    let app = router_embedded(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| format!("Failed to bind 127.0.0.1:{}: {}", port, e))?;

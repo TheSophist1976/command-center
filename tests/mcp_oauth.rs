@@ -710,3 +710,325 @@ async fn rerendered_401_page_escapes_hidden_fields() {
     assert!(!r.body.contains("<script>"));
     assert!(r.body.contains("value=\"&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\""));
 }
+
+// ---------------------------------------------------------------------------
+// Listener: bearer check, host check, isolation, startup gating
+// ---------------------------------------------------------------------------
+
+const PUBLIC_HOST: &str = "omarchy.tail431c5d.ts.net";
+
+fn listener(st: &Arc<McpState>) -> Router {
+    task::mcp::router(st.clone())
+}
+
+fn mcp_req(method: &str, uri: &str, token: Option<&str>, body: &str) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(uri).header("host", PUBLIC_HOST).header("content-type", "application/json");
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+/// Runs the OAuth store flow directly and returns a live access token.
+fn mint_token(st: &Arc<McpState>) -> String {
+    let id = register(st);
+    let ver = verifier();
+    let code = st.store.issue_code(&id, CLAUDE_CB, &challenge_of(&ver)).unwrap();
+    st.store.redeem_code(&code, &id, CLAUDE_CB, &ver).unwrap().access_token
+}
+
+const LIST: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+#[tokio::test]
+async fn mcp_without_token_is_401_with_resource_metadata_header() {
+    let (_d, st) = make();
+    let r = raw(listener(&st), mcp_req("POST", "/mcp", None, LIST)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.headers["www-authenticate"],
+        format!("Bearer resource_metadata=\"{PUBLIC}/.well-known/oauth-protected-resource\"").as_str()
+    );
+    assert_eq!(r.headers["cache-control"], "no-store");
+}
+
+#[tokio::test]
+async fn resource_metadata_header_has_no_double_slash_for_trailing_slash_url() {
+    let (d, st) = make();
+    let st2 = Arc::new(McpState {
+        store: Store::open(&d.path().join("mcp-auth.json")),
+        public_url: format!("{PUBLIC}/"),
+        inner: router(AppState {
+            db_path: d.path().join("tasks.db"),
+            notes_dir: d.path().join("Notes"),
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            change_tx: tokio::sync::broadcast::channel(16).0,
+            update: st.app.update.clone(),
+        }),
+        app: st.app.clone(),
+    });
+    let r = raw(listener(&st2), mcp_req("POST", "/mcp", None, LIST)).await;
+    assert_eq!(r.headers["www-authenticate"], format!("Bearer resource_metadata=\"{PUBLIC}/.well-known/oauth-protected-resource\"").as_str());
+}
+
+#[tokio::test]
+async fn malformed_bearer_forms_are_401() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    for value in [
+        tok.clone(),                      // no scheme
+        format!("Basic {tok}"),           // wrong scheme
+        "Bearer".to_string(),             // no token
+        "Bearer ".to_string(),            // empty token
+        format!("Bearer {tok} extra"),    // trailing junk
+        format!("Bearer  {tok}"),         // double space
+        "Bearer not-a-real-token".to_string(), // unknown
+    ] {
+        let req = Request::post("/mcp").header("host", PUBLIC_HOST).header("authorization", value.clone()).body(Body::from(LIST)).unwrap();
+        let r = raw(listener(&st), req).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{value}");
+        assert!(r.headers.contains_key("www-authenticate"), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn revoked_token_is_401() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    assert_eq!(raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), LIST)).await.status, StatusCode::OK);
+    st.store.revoke_all().unwrap();
+    assert_eq!(raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), LIST)).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn expired_token_is_401() {
+    let (d, st) = make();
+    let tok = mint_token(&st);
+    // Age the stored token by rewriting its expiry in the auth file (no production test hook needed).
+    let path = d.path().join("mcp-auth.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v["tokens"][0]["access_expires"] = json!(1);
+    std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+    assert!(!st.store.verify_access(&tok));
+    assert_eq!(raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), LIST)).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn unreadable_store_denies() {
+    let (d, st) = make();
+    let tok = mint_token(&st);
+    std::fs::write(d.path().join("mcp-auth.json"), "{ not json").unwrap();
+    assert_eq!(raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), LIST)).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn valid_token_can_call_tools_list() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    let r = raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), LIST)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.headers["content-type"], "application/json");
+    assert_eq!(r.headers["cache-control"], "no-store");
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["id"], 1);
+    assert!(v["result"]["tools"].as_array().unwrap().len() >= 10);
+}
+
+#[tokio::test]
+async fn notification_returns_202_empty() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    let r = raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert_eq!(r.body, "");
+}
+
+#[tokio::test]
+async fn client_response_message_without_method_returns_202() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    for body in [r#"{"jsonrpc":"2.0","id":7,"result":{}}"#, r#"{"jsonrpc":"2.0","id":7,"error":{"code":-1,"message":"x"}}"#] {
+        let r = raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), body)).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(r.body, "");
+    }
+}
+
+#[tokio::test]
+async fn malformed_json_is_200_parse_error_and_batches_are_rejected() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    let r = raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), "{nope")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["error"]["code"], -32700);
+    assert_eq!(v["id"], Value::Null);
+
+    let r = raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), &format!("[{LIST}]"))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap()["error"]["code"], -32600);
+}
+
+#[tokio::test]
+async fn get_and_delete_mcp_are_405_with_allow_post() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    for m in ["GET", "DELETE", "PUT"] {
+        let r = raw(listener(&st), mcp_req(m, "/mcp", Some(&tok), "")).await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{m}");
+        assert_eq!(r.headers["allow"], "POST", "{m}");
+    }
+}
+
+#[tokio::test]
+async fn oversized_mcp_body_is_rejected() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    let big = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":{{"pad":"{}"}}}}"#, "a".repeat(1024 * 1024 + 10));
+    let r = raw(listener(&st), mcp_req("POST", "/mcp", Some(&tok), &big)).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn api_paths_are_404_on_mcp_port() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    for token in [None, Some(tok.as_str())] {
+        for (m, p) in [
+            ("GET", "/api/tasks"),
+            ("GET", "/api/version"),
+            ("GET", "/"),
+            ("GET", "/index.html"),
+            ("GET", "/assets/app.js"),
+            ("DELETE", "/api/tasks/1"),
+            ("POST", "/api/tasks"),
+            ("GET", "/mcp/"),
+            ("GET", "/%2e%2e/etc/passwd"),
+        ] {
+            let r = raw(listener(&st), mcp_req(m, p, token, "{}")).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{m} {p} token={}", token.is_some());
+            assert!(!r.body.contains("<html") && !r.body.contains("\"tasks\""), "{m} {p}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn wrong_host_header_is_403_on_every_route() {
+    let (_d, st) = make();
+    let tok = mint_token(&st);
+    let routes = [
+        ("POST", "/mcp"),
+        ("GET", "/mcp"),
+        ("GET", "/.well-known/oauth-protected-resource"),
+        ("GET", "/.well-known/oauth-authorization-server"),
+        ("POST", "/register"),
+        ("GET", "/authorize"),
+        ("POST", "/token"),
+        ("GET", "/api/tasks"),
+        ("GET", "/"),
+    ];
+    for (m, p) in routes {
+        for host in [Some("evil.example"), Some("127.0.0.1"), Some("localhost:4289"), None] {
+            let mut b = Request::builder().method(m).uri(p).header("authorization", format!("Bearer {tok}"));
+            if let Some(h) = host {
+                b = b.header("host", h);
+            }
+            let r = raw(listener(&st), b.body(Body::from("{}")).unwrap()).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{m} {p} host={host:?}");
+        }
+    }
+    // Port and case are ignored.
+    for host in [PUBLIC_HOST.to_string(), format!("{PUBLIC_HOST}:8443"), PUBLIC_HOST.to_uppercase(), format!("{PUBLIC_HOST}:1")] {
+        let req = Request::get("/.well-known/oauth-protected-resource").header("host", host.as_str()).body(Body::empty()).unwrap();
+        assert_eq!(raw(listener(&st), req).await.status, StatusCode::OK, "{host}");
+    }
+    // A host that merely contains or extends the real one is refused.
+    for host in [format!("x{PUBLIC_HOST}"), format!("{PUBLIC_HOST}.evil.example"), format!("evil.example:{PUBLIC_HOST}")] {
+        let req = Request::get("/.well-known/oauth-protected-resource").header("host", host.as_str()).body(Body::empty()).unwrap();
+        assert_eq!(raw(listener(&st), req).await.status, StatusCode::FORBIDDEN, "{host}");
+    }
+}
+
+fn app_state(dir: &tempfile::TempDir) -> AppState {
+    AppState {
+        db_path: dir.path().join("tasks.db"),
+        notes_dir: dir.path().join("Notes"),
+        write_lock: Arc::new(tokio::sync::Mutex::new(())),
+        change_tx: tokio::sync::broadcast::channel(16).0,
+        update: Arc::new(task::update_state::UpdateState::new("http://127.0.0.1:1".into(), "/nonexistent/task".into(), false)),
+    }
+}
+
+#[tokio::test]
+async fn listener_not_started_without_public_url_or_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("mcp-auth.json");
+    // No URL, no passphrase.
+    assert!(task::mcp::serve_with(app_state(&dir), store_path.clone(), None, 0).await.unwrap().is_none());
+    // URL but no passphrase.
+    assert!(task::mcp::serve_with(app_state(&dir), store_path.clone(), Some(PUBLIC.into()), 0).await.unwrap().is_none());
+    // Passphrase but no URL.
+    Store::open(&store_path).set_passphrase(PASS).unwrap();
+    assert!(task::mcp::serve_with(app_state(&dir), store_path.clone(), None, 0).await.unwrap().is_none());
+    assert!(task::mcp::serve_with(app_state(&dir), store_path, Some("  ".into()), 0).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn http_public_url_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("mcp-auth.json");
+    Store::open(&store_path).set_passphrase(PASS).unwrap();
+    for url in ["http://omarchy.example", "ftp://x", "omarchy.example"] {
+        assert!(task::mcp::serve_with(app_state(&dir), store_path.clone(), Some(url.into()), 0).await.unwrap().is_none(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn end_to_end_over_a_real_socket_adds_a_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("mcp-auth.json");
+    Store::open(&store_path).set_passphrase(PASS).unwrap();
+    let app = app_state(&dir);
+    let db_path = app.db_path.clone();
+    let (_handle, addr) = task::mcp::serve_with(app, store_path, Some(PUBLIC.into()), 0).await.unwrap().expect("started");
+    assert!(addr.ip().is_loopback());
+    let base = format!("http://{addr}");
+    let c = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let host = "omarchy.tail431c5d.ts.net:8443";
+
+    // Wrong host over the real socket.
+    assert_eq!(c.get(format!("{base}/.well-known/oauth-protected-resource")).send().await.unwrap().status(), 403);
+
+    let reg: Value = c
+        .post(format!("{base}/register"))
+        .header("host", host)
+        .header("content-type", "application/json")
+        .body(json!({"redirect_uris": [CLAUDE_CB], "client_name": "t"}).to_string())
+        .send().await.unwrap().json().await.unwrap();
+    let id = reg["client_id"].as_str().unwrap().to_string();
+    let ver = verifier();
+    let chal = challenge_of(&ver);
+    let mut pairs = auth_pairs(&id, CLAUDE_CB, &chal, "st");
+    pairs.push(("passphrase", PASS));
+    let r = c.post(format!("{base}/authorize")).header("host", host).header("content-type", "application/x-www-form-urlencoded").body(form(&pairs)).send().await.unwrap();
+    assert_eq!(r.status(), 302);
+    let code = query_param(r.headers()["location"].to_str().unwrap(), "code").unwrap();
+    let tok: Value = c
+        .post(format!("{base}/token"))
+        .header("host", host)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form(&code_exchange(&code, &id, &ver)))
+        .send().await.unwrap().json().await.unwrap();
+    let access = tok["access_token"].as_str().unwrap();
+
+    let call: Value = c
+        .post(format!("{base}/mcp"))
+        .header("host", host)
+        .header("authorization", format!("Bearer {access}"))
+        .header("content-type", "application/json")
+        .body(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"from the mcp socket"}}}).to_string())
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(call["result"]["isError"], false, "{call}");
+
+    let file = task::db::load(&db_path).unwrap();
+    assert!(file.tasks.iter().any(|t| t.title == "from the mcp socket"));
+}
