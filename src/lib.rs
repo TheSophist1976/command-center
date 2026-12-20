@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 pub mod lifecycle;
 pub mod managed;
+pub mod mcp;
 pub mod note;
 pub mod parser;
 pub mod prompt;

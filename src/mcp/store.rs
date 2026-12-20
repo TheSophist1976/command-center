@@ -1,0 +1,481 @@
+//! Persistent auth state for the remote MCP endpoint: passphrase hash,
+//! registered OAuth clients, auth codes and tokens, in one 0600 JSON file.
+//! Secrets are stored only as hashes (argon2 for the passphrase, SHA-256 hex
+//! for codes and tokens).
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const MIN_PASSPHRASE_LEN: usize = 12;
+const CODE_TTL: i64 = 300;
+const ACCESS_TTL: i64 = 3600;
+const LOCKOUT_WINDOW: i64 = 900;
+const LOCKOUT_FAILURES: usize = 5;
+/// Rotated-out refresh records are kept (for reuse detection) this long past access expiry.
+const RETIRED_KEEP: i64 = 30 * 24 * 3600;
+
+/// Serialises read-modify-write cycles within this process.
+static LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Client {
+    pub client_id: String,
+    pub redirect_uris: Vec<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenPair {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CodeRec {
+    hash: String,
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    expires: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TokenRec {
+    client_id: String,
+    access_hash: String,
+    access_expires: i64,
+    refresh_hash: String,
+    /// True once this refresh token has been exchanged; presenting it again is reuse.
+    refresh_used: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Data {
+    passphrase_hash: Option<String>,
+    clients: Vec<Client>,
+    codes: Vec<CodeRec>,
+    tokens: Vec<TokenRec>,
+    failures: Vec<i64>,
+}
+
+pub struct Store {
+    path: PathBuf,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf).map_err(|e| format!("Random source failed: {}", e))?;
+    Ok(buf)
+}
+
+fn random_token() -> Result<String, String> {
+    Ok(URL_SAFE_NO_PAD.encode(random_bytes::<32>()?))
+}
+
+fn pkce_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Store {
+        Store { path: path.to_path_buf() }
+    }
+
+    /// `mcp-auth.json` next to the config file (honors `TASK_CONFIG_FILE`).
+    pub fn default_path() -> PathBuf {
+        let dir = crate::config::config_path()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_default();
+        dir.join("mcp-auth.json")
+    }
+
+    fn load(&self) -> Result<Data, String> {
+        match fs::read_to_string(&self.path) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("Corrupt MCP auth file: {}", e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Data::default()),
+            Err(e) => Err(format!("Failed to read MCP auth file: {}", e)),
+        }
+    }
+
+    fn save(&self, data: &Data) -> Result<(), String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {}", e))?;
+        }
+        let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("Failed to write MCP auth file: {}", e))?;
+        f.write_all(json.as_bytes()).map_err(|e| format!("Failed to write MCP auth file: {}", e))?;
+        f.sync_all().map_err(|e| format!("Failed to write MCP auth file: {}", e))?;
+        drop(f);
+        fs::rename(&tmp, &self.path).map_err(|e| format!("Failed to replace MCP auth file: {}", e))?;
+        Ok(())
+    }
+
+    /// Load, mutate, and save. The closure's `Err` aborts without saving.
+    fn update<T>(&self, f: impl FnOnce(&mut Data) -> Result<T, String>) -> Result<T, String> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.load()?;
+        let out = f(&mut data)?;
+        self.save(&data)?;
+        Ok(out)
+    }
+
+    /// Like `update`, but saves even when the closure returns `Err`
+    /// (used where a failed attempt must still consume state).
+    fn update_always<T>(&self, f: impl FnOnce(&mut Data) -> Result<T, String>) -> Result<T, String> {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut data = self.load()?;
+        let out = f(&mut data);
+        self.save(&data)?;
+        out
+    }
+
+    fn read(&self) -> Data {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.load().unwrap_or_default()
+    }
+
+    // -- passphrase --
+
+    pub fn set_passphrase(&self, pw: &str) -> Result<(), String> {
+        if pw.chars().count() < MIN_PASSPHRASE_LEN {
+            return Err(format!("Passphrase must be at least {} characters.", MIN_PASSPHRASE_LEN));
+        }
+        let salt = SaltString::encode_b64(&random_bytes::<16>()?).map_err(|e| e.to_string())?;
+        let hash = Argon2::default()
+            .hash_password(pw.as_bytes(), &salt)
+            .map_err(|e| format!("Failed to hash passphrase: {}", e))?
+            .to_string();
+        self.update(|d| {
+            d.passphrase_hash = Some(hash);
+            Ok(())
+        })
+    }
+
+    pub fn check_passphrase(&self, pw: &str) -> bool {
+        let Some(stored) = self.read().passphrase_hash else { return false };
+        let Ok(parsed) = PasswordHash::new(&stored) else { return false };
+        Argon2::default().verify_password(pw.as_bytes(), &parsed).is_ok()
+    }
+
+    pub fn has_passphrase(&self) -> bool {
+        self.read().passphrase_hash.is_some()
+    }
+
+    // -- clients --
+
+    pub fn register_client(&self, redirect_uris: Vec<String>, name: Option<String>) -> Result<Client, String> {
+        if redirect_uris.is_empty() {
+            return Err("At least one redirect URI is required.".to_string());
+        }
+        let client = Client { client_id: random_token()?, redirect_uris, name };
+        let c = client.clone();
+        self.update(|d| {
+            d.clients.push(c);
+            Ok(())
+        })?;
+        Ok(client)
+    }
+
+    pub fn get_client(&self, id: &str) -> Option<Client> {
+        self.read().clients.into_iter().find(|c| c.client_id == id)
+    }
+
+    // -- authorization codes --
+
+    pub fn issue_code(&self, client_id: &str, redirect_uri: &str, code_challenge: &str) -> Result<String, String> {
+        let code = random_token()?;
+        let rec = CodeRec {
+            hash: sha256_hex(&code),
+            client_id: client_id.to_string(),
+            redirect_uri: redirect_uri.to_string(),
+            code_challenge: code_challenge.to_string(),
+            expires: now() + CODE_TTL,
+        };
+        self.update(|d| {
+            let t = now();
+            d.codes.retain(|c| c.expires > t);
+            d.codes.push(rec);
+            Ok(())
+        })?;
+        Ok(code)
+    }
+
+    pub fn redeem_code(
+        &self,
+        code: &str,
+        client_id: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<TokenPair, String> {
+        let hash = sha256_hex(code);
+        self.update_always(|d| {
+            let t = now();
+            // Single use: removed whether or not the checks below pass.
+            let idx = d.codes.iter().position(|c| c.hash == hash).ok_or("invalid_grant")?;
+            let rec = d.codes.remove(idx);
+            if rec.expires <= t {
+                return Err("invalid_grant".to_string());
+            }
+            if rec.client_id != client_id || rec.redirect_uri != redirect_uri {
+                return Err("invalid_grant".to_string());
+            }
+            if pkce_challenge(code_verifier) != rec.code_challenge {
+                return Err("invalid_grant".to_string());
+            }
+            mint(d, client_id, t)
+        })
+    }
+
+    // -- tokens --
+
+    pub fn refresh(&self, refresh_token: &str, client_id: &str) -> Result<TokenPair, String> {
+        let hash = sha256_hex(refresh_token);
+        self.update_always(|d| {
+            let t = now();
+            let idx = d
+                .tokens
+                .iter()
+                .position(|r| r.refresh_hash == hash && r.client_id == client_id)
+                .ok_or("invalid_grant")?;
+            if d.tokens[idx].refresh_used {
+                // Reuse of a rotated-out token: assume theft, revoke the family.
+                d.tokens.retain(|r| r.client_id != client_id);
+                return Err("invalid_grant".to_string());
+            }
+            d.tokens[idx].refresh_used = true;
+            d.tokens.retain(|r| !(r.refresh_used && r.access_expires + RETIRED_KEEP < t));
+            mint(d, client_id, t)
+        })
+    }
+
+    pub fn verify_access(&self, token: &str) -> bool {
+        self.verify_access_at(token, now())
+    }
+
+    pub fn verify_access_at(&self, token: &str, now: i64) -> bool {
+        let hash = sha256_hex(token);
+        self.read().tokens.iter().any(|r| r.access_hash == hash && r.access_expires > now)
+    }
+
+    /// Drops tokens, codes and clients (the passphrase is kept). Returns tokens removed.
+    pub fn revoke_all(&self) -> Result<usize, String> {
+        self.update(|d| {
+            let n = d.tokens.len();
+            d.tokens.clear();
+            d.codes.clear();
+            d.clients.clear();
+            Ok(n)
+        })
+    }
+
+    /// (registered clients, live access tokens) at `now`.
+    pub fn counts_at(&self, now: i64) -> (usize, usize) {
+        let d = self.read();
+        (d.clients.len(), d.tokens.iter().filter(|r| r.access_expires > now).count())
+    }
+
+    // -- brute-force lockout --
+
+    pub fn record_failure(&self, now: i64) {
+        let _ = self.update(|d| {
+            d.failures.retain(|f| *f > now - LOCKOUT_WINDOW);
+            d.failures.push(now);
+            Ok(())
+        });
+    }
+
+    pub fn locked_out(&self, now: i64) -> bool {
+        self.read().failures.iter().filter(|f| **f > now - LOCKOUT_WINDOW).count() >= LOCKOUT_FAILURES
+    }
+}
+
+fn mint(d: &mut Data, client_id: &str, t: i64) -> Result<TokenPair, String> {
+    let access = random_token()?;
+    let refresh = random_token()?;
+    d.tokens.push(TokenRec {
+        client_id: client_id.to_string(),
+        access_hash: sha256_hex(&access),
+        access_expires: t + ACCESS_TTL,
+        refresh_hash: sha256_hex(&refresh),
+        refresh_used: false,
+    });
+    Ok(TokenPair { access_token: access, refresh_token: refresh, expires_in: ACCESS_TTL as u64 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("mcp-auth.json"));
+        (dir, s)
+    }
+
+    fn challenge(v: &str) -> String {
+        pkce_challenge(v)
+    }
+
+    fn client_and_pair(s: &Store) -> (Client, TokenPair) {
+        let c = s.register_client(vec!["https://x/cb".into()], None).unwrap();
+        let code = s.issue_code(&c.client_id, "https://x/cb", &challenge("verifier")).unwrap();
+        let pair = s.redeem_code(&code, &c.client_id, "https://x/cb", "verifier").unwrap();
+        (c, pair)
+    }
+
+    #[test]
+    fn passphrase_roundtrip_and_min_length() {
+        let (_d, s) = store();
+        assert!(!s.has_passphrase());
+        assert!(s.set_passphrase("short").is_err());
+        assert!(!s.has_passphrase());
+        s.set_passphrase("correct horse battery").unwrap();
+        assert!(s.has_passphrase());
+        assert!(s.check_passphrase("correct horse battery"));
+        assert!(!s.check_passphrase("wrong horse battery!"));
+    }
+
+    #[test]
+    fn file_is_0600_and_contains_no_plaintext() {
+        let (d, s) = store();
+        s.set_passphrase("correct horse battery").unwrap();
+        let (_c, pair) = client_and_pair(&s);
+        let code = {
+            let c = s.register_client(vec!["https://x/cb".into()], None).unwrap();
+            s.issue_code(&c.client_id, "https://x/cb", &challenge("v2")).unwrap()
+        };
+        let path = d.path().join("mcp-auth.json");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let content = fs::read_to_string(&path).unwrap();
+        for secret in ["correct horse battery", &pair.access_token, &pair.refresh_token, &code] {
+            assert!(!content.contains(secret), "plaintext secret found in file");
+        }
+        assert!(content.contains(&sha256_hex(&pair.access_token)));
+    }
+
+    #[test]
+    fn code_is_single_use() {
+        let (_d, s) = store();
+        let c = s.register_client(vec!["https://x/cb".into()], None).unwrap();
+        let code = s.issue_code(&c.client_id, "https://x/cb", &challenge("v")).unwrap();
+        assert!(s.redeem_code(&code, &c.client_id, "https://x/cb", "v").is_ok());
+        assert!(s.redeem_code(&code, &c.client_id, "https://x/cb", "v").is_err());
+    }
+
+    #[test]
+    fn pkce_verifier_must_match_challenge() {
+        let (_d, s) = store();
+        let c = s.register_client(vec!["https://x/cb".into()], None).unwrap();
+        let code = s.issue_code(&c.client_id, "https://x/cb", &challenge("right")).unwrap();
+        assert!(s.redeem_code(&code, &c.client_id, "https://x/cb", "wrong").is_err());
+        // The failed attempt burned the code.
+        assert!(s.redeem_code(&code, &c.client_id, "https://x/cb", "right").is_err());
+        let code = s.issue_code(&c.client_id, "https://x/cb", &challenge("right")).unwrap();
+        assert!(s.redeem_code(&code, &c.client_id, "https://x/cb", "right").is_ok());
+    }
+
+    #[test]
+    fn code_bound_to_client_and_redirect_uri() {
+        let (_d, s) = store();
+        let a = s.register_client(vec!["https://x/cb".into()], None).unwrap();
+        let b = s.register_client(vec!["https://x/cb".into()], None).unwrap();
+        let code = s.issue_code(&a.client_id, "https://x/cb", &challenge("v")).unwrap();
+        assert!(s.redeem_code(&code, &b.client_id, "https://x/cb", "v").is_err());
+        let code = s.issue_code(&a.client_id, "https://x/cb", &challenge("v")).unwrap();
+        assert!(s.redeem_code(&code, &a.client_id, "https://evil/cb", "v").is_err());
+        let code = s.issue_code(&a.client_id, "https://x/cb", &challenge("v")).unwrap();
+        assert!(s.redeem_code(&code, &a.client_id, "https://x/cb", "v").is_ok());
+    }
+
+    #[test]
+    fn refresh_rotates_and_old_refresh_reuse_revokes_family() {
+        let (_d, s) = store();
+        let (c, first) = client_and_pair(&s);
+        let second = s.refresh(&first.refresh_token, &c.client_id).unwrap();
+        assert_ne!(first.refresh_token, second.refresh_token);
+        assert!(s.verify_access(&second.access_token));
+        // Reusing the rotated-out token fails and revokes the whole family.
+        assert!(s.refresh(&first.refresh_token, &c.client_id).is_err());
+        assert!(!s.verify_access(&second.access_token));
+        assert!(s.refresh(&second.refresh_token, &c.client_id).is_err());
+    }
+
+    #[test]
+    fn refresh_requires_matching_client() {
+        let (_d, s) = store();
+        let (_c, pair) = client_and_pair(&s);
+        assert!(s.refresh(&pair.refresh_token, "other-client").is_err());
+        assert!(s.verify_access(&pair.access_token));
+    }
+
+    #[test]
+    fn access_token_expires_after_an_hour() {
+        let (_d, s) = store();
+        let (_c, pair) = client_and_pair(&s);
+        assert_eq!(pair.expires_in, 3600);
+        assert!(s.verify_access_at(&pair.access_token, now() + 3599));
+        assert!(!s.verify_access_at(&pair.access_token, now() + 3601));
+    }
+
+    #[test]
+    fn revoke_all_invalidates_access_tokens() {
+        let (_d, s) = store();
+        s.set_passphrase("correct horse battery").unwrap();
+        let (c, pair) = client_and_pair(&s);
+        assert!(s.verify_access(&pair.access_token));
+        assert_eq!(s.revoke_all().unwrap(), 1);
+        assert!(!s.verify_access(&pair.access_token));
+        assert!(s.get_client(&c.client_id).is_none());
+        assert!(s.has_passphrase());
+    }
+
+    #[test]
+    fn lockout_after_five_failures_in_window() {
+        let (_d, s) = store();
+        let t = 1_000_000;
+        for i in 0..4 {
+            s.record_failure(t + i);
+            assert!(!s.locked_out(t + i));
+        }
+        s.record_failure(t + 4);
+        assert!(s.locked_out(t + 5));
+        assert!(!s.locked_out(t + 4 + 900));
+    }
+
+    #[test]
+    fn default_path_is_next_to_config_file() {
+        let p = Store::default_path();
+        assert_eq!(p.file_name().unwrap(), "mcp-auth.json");
+    }
+}

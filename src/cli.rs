@@ -45,6 +45,12 @@ pub enum Command {
         subcommand: ConfigCommand,
     },
 
+    /// Manage the remote MCP endpoint (passphrase, status, revoke, setup)
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+
     /// Manage notes
     Note {
         #[command(subcommand)]
@@ -469,6 +475,24 @@ pub enum ConfigCommand {
         /// Configuration key (e.g., default-dir)
         key: String,
     },
+}
+
+#[derive(Subcommand)]
+pub enum McpCommand {
+    /// Set the passphrase used to approve remote MCP connections
+    SetPassphrase {
+        /// Passphrase (prompted twice without echo when omitted)
+        passphrase: Option<String>,
+    },
+
+    /// Show remote MCP configuration and token counts
+    Status,
+
+    /// Revoke all clients and tokens (the passphrase is kept)
+    Revoke,
+
+    /// Print the Tailscale Funnel commands and connector URL
+    Setup,
 }
 
 #[derive(Subcommand)]
