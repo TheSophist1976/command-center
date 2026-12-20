@@ -232,6 +232,10 @@ impl Store {
         Ok(client)
     }
 
+    pub fn client_count(&self) -> usize {
+        self.read().clients.len()
+    }
+
     pub fn get_client(&self, id: &str) -> Option<Client> {
         self.read().clients.into_iter().find(|c| c.client_id == id)
     }
