@@ -237,6 +237,8 @@ fn run(cli: Cli) -> Result<(), (i32, String)> {
             Ok(())
         }
 
+        Some(Command::Mcp { command }) => task::mcp::cli::run(command).map_err(|e| (1, e)),
+
         Some(Command::Agent { subcommand }) => {
             let notes_dir = task::db::resolve_notes_dir(&path);
 
