@@ -22,7 +22,6 @@ fn defs() -> Vec<ToolDef> {
         "tags": s("Comma-separated tags"),
         "agent": s("Agent profile to assign the task to"),
         "description": s("Description (markdown)"),
-        "instructions": s("Instructions for the agent working the task"),
         "quadrant": s("Eisenhower quadrant (empty string clears on edit)"),
         "delegate": s("Person the task is delegated to (empty string clears on edit)"),
         "follow_up": s("Follow-up date, YYYY-MM-DD (empty string clears on edit)"),
@@ -37,7 +36,6 @@ fn defs() -> Vec<ToolDef> {
         "effort": s("Effort estimate"),
         "work_status": s("Work status the agent or human is in, todo, in-progress, waiting-for-review, changes-requested, needs-input or failing; the lifecycle may refuse moves a human cannot make"),
         "recurrence": s("Recurrence pattern, e.g. weekly"),
-        "kind": s("\"service\" converts the task to a service, \"task\" turns it back"),
     }).as_object().unwrap().clone());
 
     vec![
@@ -147,6 +145,22 @@ fn query(args: &Value, keys: &[&str]) -> String {
     if parts.is_empty() { String::new() } else { format!("?{}", parts.join("&")) }
 }
 
+/// Fields a remote connector may never set: agents run `instructions` headlessly on this
+/// machine, and `kind` creates or converts services (scheduled agent jobs).
+const FORBIDDEN_TASK_FIELDS: [&str; 2] = ["instructions", "kind"];
+
+fn reject_forbidden(args: &Value) -> Result<(), String> {
+    for f in FORBIDDEN_TASK_FIELDS {
+        if args.get(f).is_some() {
+            return Err(format!(
+                "The `{}` field is not available over MCP: tasks assigned to agents run on the user's machine, so instructions and service creation can only be set from the web UI or CLI.",
+                f
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Everything in `args` except `id`, as a JSON object body.
 fn body_without_id(args: &Value) -> Value {
     let mut m: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
@@ -186,8 +200,14 @@ async fn dispatch(inner: &Router, state: &AppState, name: &str, args: &Value) ->
         "list_projects" => send(inner, "GET", &format!("/api/projects{}", query(args, &["include_archived"])), None).await,
         "list_people" => send(inner, "GET", "/api/people", None).await,
         "service_runs" => send(inner, "GET", &format!("/api/services/{}/runs", id_of(args)?), None).await,
-        "add_task" => send(inner, "POST", "/api/tasks", Some(args.clone())).await,
-        "edit_task" => send(inner, "PATCH", &format!("/api/tasks/{}", id_of(args)?), Some(body_without_id(args))).await,
+        "add_task" => {
+            reject_forbidden(args)?;
+            send(inner, "POST", "/api/tasks", Some(args.clone())).await
+        }
+        "edit_task" => {
+            reject_forbidden(args)?;
+            send(inner, "PATCH", &format!("/api/tasks/{}", id_of(args)?), Some(body_without_id(args))).await
+        }
         "complete_task" => send(inner, "POST", &format!("/api/tasks/{}/done", id_of(args)?), None).await,
         "reopen_task" => send(inner, "POST", &format!("/api/tasks/{}/reopen", id_of(args)?), None).await,
         "thread_post" => send(inner, "POST", &format!("/api/tasks/{}/thread", id_of(args)?), Some(body_without_id(args))).await,

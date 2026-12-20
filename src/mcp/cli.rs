@@ -7,6 +7,17 @@ use super::store::Store;
 use crate::cli::McpCommand;
 
 pub const DEFAULT_PORT: u16 = 4289;
+
+/// Port from a `TASK_MCP_PORT` value; unset or unparsable falls back to the default.
+pub fn port_from(v: Option<&str>) -> u16 {
+    v.and_then(|p| p.parse::<u16>().ok()).unwrap_or(DEFAULT_PORT)
+}
+
+/// The local MCP listener port, honoring `TASK_MCP_PORT`.
+pub fn listener_port() -> u16 {
+    port_from(std::env::var("TASK_MCP_PORT").ok().as_deref())
+}
+
 const FUNNEL_URL: &str = "https://omarchy.tail431c5d.ts.net:8443";
 
 pub fn run(command: McpCommand) -> Result<(), String> {
@@ -31,7 +42,7 @@ pub fn run(command: McpCommand) -> Result<(), String> {
             Ok(())
         }
         McpCommand::Setup => {
-            print!("{}", setup_text(crate::config::read_config_value("mcp-public-url").as_deref()));
+            print!("{}", setup_text(crate::config::read_config_value("mcp-public-url").as_deref(), listener_port()));
             Ok(())
         }
     }
@@ -81,7 +92,7 @@ fn status_report(store: &Store, url: Option<String>, now: i64) -> String {
     ));
     out.push_str(&format!("clients: {}\n", clients));
     out.push_str(&format!("live access tokens: {}\n", tokens));
-    let port = std::env::var("TASK_MCP_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(DEFAULT_PORT);
+    let port = listener_port();
     if has_pw && url_check.is_ok() {
         out.push_str(&format!("listener: would start on 127.0.0.1:{} with `task serve`\n", port));
     } else {
@@ -90,7 +101,7 @@ fn status_report(store: &Store, url: Option<String>, now: i64) -> String {
     out
 }
 
-fn setup_text(configured_url: Option<&str>) -> String {
+fn setup_text(configured_url: Option<&str>, port: u16) -> String {
     let (url, note) = match check_public_url(configured_url) {
         Ok(u) => (u, String::new()),
         Err(why) => (
@@ -98,10 +109,10 @@ fn setup_text(configured_url: Option<&str>) -> String {
             format!("(mcp-public-url is {}; using the suggested Funnel URL)\n\n", why),
         ),
     };
-    format!("{}{}", note, setup_body(&url))
+    format!("{}{}", note, setup_body(&url, port))
 }
 
-fn setup_body(url: &str) -> String {
+fn setup_body(url: &str, port: u16) -> String {
     format!(
         "Expose the MCP endpoint with Tailscale Funnel (run these yourself):\n\n  \
          task config set mcp-public-url {url}\n  \
@@ -112,7 +123,7 @@ fn setup_body(url: &str) -> String {
          Also set a passphrase with `task mcp set-passphrase`; `task serve` starts the\n\
          listener only when both the passphrase and mcp-public-url are set.\n",
         url = url,
-        port = DEFAULT_PORT
+        port = port
     )
 }
 
@@ -187,7 +198,7 @@ mod tests {
 
     #[test]
     fn setup_prints_commands_and_connector_url() {
-        let t = setup_text(None);
+        let t = setup_text(None, DEFAULT_PORT);
         assert!(t.contains("tailscale funnel --bg --https=8443 http://127.0.0.1:4289"));
         assert!(t.contains("https://omarchy.tail431c5d.ts.net:8443/mcp"));
         assert!(t.contains("tailnet policy"));
@@ -195,11 +206,21 @@ mod tests {
 
     #[test]
     fn setup_uses_configured_url_for_connector() {
-        let t = setup_text(Some("https://other.example.net/"));
+        let t = setup_text(Some("https://other.example.net/"), DEFAULT_PORT);
         assert!(t.contains("  https://other.example.net/mcp\n"));
         assert!(!t.contains("omarchy.tail431c5d.ts.net/mcp"));
-        let t = setup_text(Some("http://insecure"));
+        let t = setup_text(Some("http://insecure"), DEFAULT_PORT);
         assert!(t.contains("must start with https://"));
         assert!(t.contains("https://omarchy.tail431c5d.ts.net:8443/mcp"));
+    }
+
+    #[test]
+    fn setup_prints_the_configured_port() {
+        assert_eq!(port_from(Some("5555")), 5555);
+        assert_eq!(port_from(Some("junk")), DEFAULT_PORT);
+        assert_eq!(port_from(None), DEFAULT_PORT);
+        let t = setup_text(None, port_from(Some("5555")));
+        assert!(t.contains("http://127.0.0.1:5555"));
+        assert!(!t.contains("4289"));
     }
 }

@@ -68,7 +68,9 @@ async fn authorization_server(State(st): State<Arc<McpState>>) -> Json<Value> {
 
 async fn register(State(st): State<Arc<McpState>>, body: Bytes) -> (StatusCode, Json<Value>) {
     let allow_local = std::env::var("TASK_MCP_ALLOW_LOCAL_REDIRECT").is_ok_and(|v| v == "1");
-    let (status, v) = register_with(&st.store, &body, allow_local);
+    // Store access takes a file lock and may fsync: keep it off the async workers.
+    let joined = tokio::task::spawn_blocking(move || register_with(&st.store, &body, allow_local)).await;
+    let (status, v) = joined.unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "server_error"));
     (status, Json(v))
 }
 
@@ -257,23 +259,25 @@ fn validate(store: &Store, p: &AuthParams) -> Result<super::store::Client, Respo
 
 async fn authorize_page(State(st): State<Arc<McpState>>, q: Result<Query<AuthParams>, QueryRejection>) -> Response {
     let Ok(Query(p)) = q else { return bad_request() };
-    match validate(&st.store, &p) {
+    let joined = tokio::task::spawn_blocking(move || match validate(&st.store, &p) {
         Ok(client) => consent_page(StatusCode::OK, &client, &p, None),
         Err(r) => r,
-    }
+    })
+    .await;
+    joined.unwrap_or_else(|_| error_page(StatusCode::INTERNAL_SERVER_ERROR, "Server error. Try again later."))
 }
 
 async fn authorize_submit(State(st): State<Arc<McpState>>, f: Result<Form<AuthParams>, FormRejection>) -> Response {
     let Ok(Form(p)) = f else { return bad_request() };
-    let client = match validate(&st.store, &p) {
-        Ok(c) => c,
-        Err(r) => return r,
-    };
-    // Fail closed. The whole critical section (global guard, argon2, store writes) runs on a
-    // blocking thread; the guard serializes attempts so the lockout check and a recorded
-    // failure cannot interleave. Only mismatches are recorded, and a store error is a deny.
-    let st2 = st.clone();
-    let joined = tokio::task::spawn_blocking(move || attempt(&st2, &client, &p)).await;
+    // Fail closed. Validation and the whole critical section (global guard, argon2, store
+    // writes) run on a blocking thread; the guard serializes attempts so the lockout check
+    // and a recorded failure cannot interleave. Only mismatches are recorded, and a store
+    // error is a deny.
+    let joined = tokio::task::spawn_blocking(move || match validate(&st.store, &p) {
+        Ok(client) => attempt(&st, &client, &p),
+        Err(r) => r,
+    })
+    .await;
     joined.unwrap_or_else(|_| error_page(StatusCode::INTERNAL_SERVER_ERROR, "Server error. Try again later."))
 }
 
@@ -336,6 +340,11 @@ fn token_error(code: &str) -> Response {
 
 async fn token(State(st): State<Arc<McpState>>, f: Result<Form<TokenParams>, FormRejection>) -> Response {
     let Ok(Form(p)) = f else { return token_error("invalid_request") };
+    // A JoinError (panic in the store) is a plain deny, never a grant.
+    tokio::task::spawn_blocking(move || token_blocking(&st, &p)).await.unwrap_or_else(|_| token_error("invalid_grant"))
+}
+
+fn token_blocking(st: &McpState, p: &TokenParams) -> Response {
     if p.grant_type.is_empty() {
         return token_error("invalid_request");
     }

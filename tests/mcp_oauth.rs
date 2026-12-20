@@ -641,11 +641,57 @@ async fn token_rejects_json_content_type_and_errors_carry_no_store() {
 #[tokio::test]
 async fn oversized_bodies_are_rejected() {
     let (_d, st) = make();
+    st.store.set_passphrase(PASS).unwrap();
+    let id = register(&st);
     let big = "a".repeat(9 * 1024);
-    let r = raw(app(&st), post_token(&[("grant_type", "refresh_token"), ("refresh_token", &big), ("client_id", "x")])).await;
+    // Without the body limit this would be a well-formed refresh grant answered `invalid_grant`.
+    let r = raw(app(&st), post_token(&[("grant_type", "refresh_token"), ("refresh_token", &big), ("client_id", &id)])).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
-    let r = raw(app(&st), post_authorize(&[("client_id", "x")], &big)).await;
-    assert!(r.status.is_client_error());
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), json!({"error": "invalid_request"}));
+    // Without the limit this valid request would reach the passphrase check (401 consent page).
+    let chal = challenge_of(&verifier());
+    let p = auth_pairs(&id, CLAUDE_CB, &chal, "s");
+    let r = raw(app(&st), post_authorize(&p, &big)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("This authorization request is invalid."));
+    assert_eq!(failures_in_file(&_d), 0);
+}
+
+fn auth_file(d: &tempfile::TempDir) -> (Vec<u8>, std::time::SystemTime) {
+    let p = d.path().join("mcp-auth.json");
+    (std::fs::read(&p).unwrap(), std::fs::metadata(&p).unwrap().modified().unwrap())
+}
+
+#[tokio::test]
+async fn bogus_token_requests_leave_the_auth_file_untouched() {
+    let (d, st) = make();
+    st.store.set_passphrase(PASS).unwrap();
+    let id = register(&st);
+    let before = auth_file(&d);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let r = raw(app(&st), post_token(&code_exchange("no-such-code", &id, &verifier()))).await;
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), json!({"error": "invalid_grant"}));
+    let r = raw(app(&st), post_token(&[("grant_type", "refresh_token"), ("refresh_token", "no-such"), ("client_id", &id)])).await;
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), json!({"error": "invalid_grant"}));
+    assert_eq!(auth_file(&d), before);
+}
+
+#[tokio::test]
+async fn expired_refresh_token_is_invalid_grant() {
+    let (d, st) = make();
+    st.store.set_passphrase(PASS).unwrap();
+    let id = register(&st);
+    let ver = verifier();
+    let code = get_code(&st, &id, &challenge_of(&ver)).await;
+    let v: Value = serde_json::from_str(&raw(app(&st), post_token(&code_exchange(&code, &id, &ver))).await.body).unwrap();
+    let rt = v["refresh_token"].as_str().unwrap().to_string();
+    let path = d.path().join("mcp-auth.json");
+    let mut f: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    f["tokens"][0]["refresh_expires"] = json!(1);
+    std::fs::write(&path, serde_json::to_string(&f).unwrap()).unwrap();
+    let r = raw(app(&st), post_token(&[("grant_type", "refresh_token"), ("refresh_token", &rt), ("client_id", &id)])).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), json!({"error": "invalid_grant"}));
 }
 
 fn failures_in_file(d: &tempfile::TempDir) -> usize {

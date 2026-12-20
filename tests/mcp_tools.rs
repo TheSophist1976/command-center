@@ -200,3 +200,37 @@ async fn next_tasks_matches_cli_json_shape() {
     }
     assert_eq!(q["tasks"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn add_and_edit_task_reject_instructions_and_kind() {
+    let (_d, inner, state) = make();
+    let r = rpc(&inner, &state, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
+    for t in r["result"]["tools"].as_array().unwrap() {
+        if t["name"] == "add_task" || t["name"] == "edit_task" {
+            let props = t["inputSchema"]["properties"].as_object().unwrap();
+            assert!(!props.contains_key("instructions") && !props.contains_key("kind"), "{}", t["name"]);
+            assert!(props.contains_key("agent") && props.contains_key("delegate"));
+        }
+    }
+    for field in ["instructions", "kind"] {
+        let val = if field == "kind" { "service" } else { "do something" };
+        let (err, msg) = call(&inner, &state, "add_task", json!({"title":"nope", field: val})).await;
+        assert!(err, "add_task with {field}");
+        assert!(msg.as_str().unwrap().contains(field), "{msg}");
+        let (_, listed) = call(&inner, &state, "list_tasks", json!({})).await;
+        assert!(listed.as_array().unwrap().iter().all(|t| t["title"] != "nope"));
+
+        let (_, added) = call(&inner, &state, "add_task", json!({"title":"plain"})).await;
+        let id = added["id"].as_u64().unwrap();
+        let (err, msg) = call(&inner, &state, "edit_task", json!({"id": id, field: val})).await;
+        assert!(err, "edit_task with {field}");
+        assert!(msg.as_str().unwrap().contains(field), "{msg}");
+        let (_, got) = call(&inner, &state, "get_task", json!({"id": id})).await;
+        assert!(got["instructions"].is_null() || got["instructions"] == "", "{got}");
+        let (_, listed) = call(&inner, &state, "list_tasks", json!({})).await;
+        assert!(listed.as_array().unwrap().iter().any(|t| t["id"] == json!(id)), "still a normal task");
+    }
+    // agent and delegate remain allowed.
+    let (err, out) = call(&inner, &state, "add_task", json!({"title":"ok","agent":"CommandCenter"})).await;
+    assert!(!err, "{out}");
+}

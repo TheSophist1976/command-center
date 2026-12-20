@@ -21,6 +21,8 @@ const LOCKOUT_WINDOW: i64 = 900;
 const LOCKOUT_FAILURES: usize = 5;
 /// Rotated-out refresh records are kept (for reuse detection) this long past access expiry.
 const RETIRED_KEEP: i64 = 30 * 24 * 3600;
+/// A refresh token is valid this long from issuance; rotation issues a fresh period.
+const REFRESH_TTL: i64 = 30 * 24 * 3600;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Client {
@@ -51,6 +53,9 @@ struct TokenRec {
     access_hash: String,
     access_expires: i64,
     refresh_hash: String,
+    /// Unix time after which the refresh token is no longer accepted.
+    #[serde(default)]
+    refresh_expires: i64,
     /// True once this refresh token has been exchanged; presenting it again is reuse.
     refresh_used: bool,
 }
@@ -178,13 +183,15 @@ impl Store {
         Ok(out)
     }
 
-    /// Like `update`, but saves even when the closure returns `Err`
-    /// (used where a failed attempt must still consume state).
-    fn update_always<T>(&self, f: impl FnOnce(&mut Data) -> Result<T, String>) -> Result<T, String> {
+    /// Load, mutate, and save only when the closure says so (second tuple field),
+    /// whatever the result. A request that matches nothing must not touch the file.
+    fn update_if<T>(&self, f: impl FnOnce(&mut Data) -> (Result<T, String>, bool)) -> Result<T, String> {
         let _guard = self.lock(true)?;
         let mut data = self.load()?;
-        let out = f(&mut data);
-        self.save(&data)?;
+        let (out, save) = f(&mut data);
+        if save {
+            self.save(&data)?;
+        }
         out
     }
 
@@ -276,43 +283,50 @@ impl Store {
         code_verifier: &str,
     ) -> Result<TokenPair, String> {
         let hash = sha256_hex(code);
-        self.update_always(|d| {
+        self.update_if(|d| {
             let t = now();
-            // Single use: removed whether or not the checks below pass.
-            let idx = d.codes.iter().position(|c| c.hash == hash).ok_or("invalid_grant")?;
+            // Unknown code: nothing to burn, so nothing is written.
+            let Some(idx) = d.codes.iter().position(|c| c.hash == hash) else {
+                return (Err("invalid_grant".to_string()), false);
+            };
+            // Single use: removed (and saved) whether or not the checks below pass.
             let rec = d.codes.remove(idx);
-            if rec.expires <= t {
-                return Err("invalid_grant".to_string());
+            if rec.expires <= t
+                || rec.client_id != client_id
+                || rec.redirect_uri != redirect_uri
+                || pkce_challenge(code_verifier) != rec.code_challenge
+            {
+                return (Err("invalid_grant".to_string()), true);
             }
-            if rec.client_id != client_id || rec.redirect_uri != redirect_uri {
-                return Err("invalid_grant".to_string());
-            }
-            if pkce_challenge(code_verifier) != rec.code_challenge {
-                return Err("invalid_grant".to_string());
-            }
-            mint(d, client_id, t)
+            (mint(d, client_id, t), true)
         })
     }
 
     // -- tokens --
 
     pub fn refresh(&self, refresh_token: &str, client_id: &str) -> Result<TokenPair, String> {
+        self.refresh_at(refresh_token, client_id, now())
+    }
+
+    fn refresh_at(&self, refresh_token: &str, client_id: &str, t: i64) -> Result<TokenPair, String> {
         let hash = sha256_hex(refresh_token);
-        self.update_always(|d| {
-            let t = now();
-            let idx = d
-                .tokens
-                .iter()
-                .position(|r| r.refresh_hash == hash && r.client_id == client_id)
-                .ok_or("invalid_grant")?;
+        self.update_if(|d| {
+            // Unknown token (or wrong client): nothing to change, nothing is written.
+            let Some(idx) = d.tokens.iter().position(|r| r.refresh_hash == hash && r.client_id == client_id) else {
+                return (Err("invalid_grant".to_string()), false);
+            };
             if d.tokens[idx].refresh_used {
                 // Reuse of a rotated-out token: assume theft, revoke the family.
                 d.tokens.retain(|r| r.client_id != client_id);
-                return Err("invalid_grant".to_string());
+                return (Err("invalid_grant".to_string()), true);
+            }
+            if d.tokens[idx].refresh_expires <= t {
+                d.tokens.retain(|r| r.refresh_expires > t);
+                return (Err("invalid_grant".to_string()), true);
             }
             d.tokens[idx].refresh_used = true;
-            d.tokens.retain(|r| !(r.refresh_used && r.access_expires + RETIRED_KEEP < t));
-            mint(d, client_id, t)
+            d.tokens.retain(|r| r.refresh_expires > t && !(r.refresh_used && r.access_expires + RETIRED_KEEP < t));
+            (mint(d, client_id, t), true)
         })
     }
 
@@ -366,6 +380,7 @@ fn mint(d: &mut Data, client_id: &str, t: i64) -> Result<TokenPair, String> {
         access_hash: sha256_hex(&access),
         access_expires: t + ACCESS_TTL,
         refresh_hash: sha256_hex(&refresh),
+        refresh_expires: t + REFRESH_TTL,
         refresh_used: false,
     });
     Ok(TokenPair { access_token: access, refresh_token: refresh, expires_in: ACCESS_TTL as u64 })
@@ -484,8 +499,40 @@ mod tests {
         let (_d, s) = store();
         let (_c, pair) = client_and_pair(&s);
         assert_eq!(pair.expires_in, 3600);
-        assert!(s.verify_access_at(&pair.access_token, now() + 3599));
-        assert!(!s.verify_access_at(&pair.access_token, now() + 3601));
+        let t = now();
+        assert!(s.verify_access_at(&pair.access_token, t + 3598));
+        assert!(!s.verify_access_at(&pair.access_token, t + 3601));
+    }
+
+    fn file_state(d: &tempfile::TempDir) -> (Vec<u8>, std::time::SystemTime) {
+        let p = d.path().join("mcp-auth.json");
+        (fs::read(&p).unwrap(), fs::metadata(&p).unwrap().modified().unwrap())
+    }
+
+    #[test]
+    fn bogus_code_or_refresh_does_not_touch_the_file() {
+        let (d, s) = store();
+        let (c, _pair) = client_and_pair(&s);
+        let before = file_state(&d);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(s.redeem_code("no-such-code", &c.client_id, "https://x/cb", "v").is_err());
+        assert!(s.refresh("no-such-refresh", &c.client_id).is_err());
+        assert_eq!(file_state(&d), before);
+    }
+
+    #[test]
+    fn refresh_token_expires_after_thirty_days_and_is_pruned() {
+        let (_d, s) = store();
+        let (c, pair) = client_and_pair(&s);
+        let t = now();
+        let day = 24 * 3600;
+        // Still valid just inside 30 days; rotation issues a fresh 30 days.
+        let second = s.refresh_at(&pair.refresh_token, &c.client_id, t + 30 * day - 5).unwrap();
+        assert!(s.refresh_at(&second.refresh_token, &c.client_id, t + 59 * day).is_ok());
+        // An unrotated token past 30 days is refused and its record pruned.
+        let (c2, p2) = client_and_pair(&s);
+        assert!(s.refresh_at(&p2.refresh_token, &c2.client_id, t + 30 * day + 5).is_err());
+        assert!(s.read().tokens.iter().all(|r| r.client_id != c2.client_id));
     }
 
     #[test]

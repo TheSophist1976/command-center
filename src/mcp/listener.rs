@@ -19,7 +19,6 @@ use super::store::Store;
 use super::{McpState, cli, rpc};
 use crate::server::AppState;
 
-const DEFAULT_PORT: u16 = 4289;
 const MAX_MCP_BODY: usize = 1024 * 1024;
 
 pub fn router(state: Arc<McpState>) -> Router {
@@ -129,7 +128,7 @@ async fn mcp_post(State(st): State<Arc<McpState>>, req: Request<Body>) -> Respon
 
 /// Starts the listener when `mcp-public-url` (https) and a passphrase are configured.
 pub async fn serve_if_configured(app: AppState, store_path: PathBuf) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
-    let port = std::env::var("TASK_MCP_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(DEFAULT_PORT);
+    let port = cli::listener_port();
     let url = crate::config::read_config_value("mcp-public-url");
     Ok(serve_with(app, store_path, url, port).await?.map(|(h, _)| h))
 }
