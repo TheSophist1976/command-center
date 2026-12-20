@@ -187,7 +187,7 @@ fn page(status: StatusCode, body: String) -> Response {
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://claude.ai https://claude.com; frame-ancestors 'none'"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -228,7 +228,7 @@ fn consent_page(status: StatusCode, client: &super::store::Client, p: &AuthParam
     let err = error.map(|e| format!("<p class=\"err\">{}</p>", html_escape(e))).unwrap_or_default();
     let inner = format!(
         "<h1>Authorize access</h1><p><strong>{}</strong> is asking to read and change your tasks in Command Center.</p>\
-<p>It will be sent to <code>{}</code>.</p>{err}\
+<p>It will be sent to <code>{}</code>. You will be sent back only to the address shown above.</p>{err}\
 <form method=\"post\" action=\"/authorize\">{hidden}\
 <label>Passphrase<input type=\"password\" name=\"passphrase\" autocomplete=\"current-password\" autofocus required></label>\
 <button type=\"submit\">Approve</button></form>",
@@ -269,19 +269,26 @@ async fn authorize_submit(State(st): State<Arc<McpState>>, f: Result<Form<AuthPa
         Ok(c) => c,
         Err(r) => return r,
     };
-    // Fail closed. Every attempt is recorded BEFORE the passphrase is evaluated, and a store
-    // error at any step is a deny. Attempts (not only failures) fill the 5-in-15-minutes window.
+    // Fail closed. The whole critical section (global guard, argon2, store writes) runs on a
+    // blocking thread; the guard serializes attempts so the lockout check and a recorded
+    // failure cannot interleave. Only mismatches are recorded, and a store error is a deny.
+    let st2 = st.clone();
+    let joined = tokio::task::spawn_blocking(move || attempt(&st2, &client, &p)).await;
+    joined.unwrap_or_else(|_| error_page(StatusCode::INTERNAL_SERVER_ERROR, "Server error. Try again later."))
+}
+
+fn attempt(st: &McpState, client: &super::store::Client, p: &AuthParams) -> Response {
     let _guard = ATTEMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     if st.store.locked_out(now) {
         return error_page(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again later.");
     }
-    if let Err(e) = st.store.record_failure(now) {
-        eprintln!("mcp: could not record authorize attempt: {e}");
-        return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Server error. Try again later.");
-    }
     if !st.store.check_passphrase(&p.passphrase) {
-        return consent_page(StatusCode::UNAUTHORIZED, &client, &p, Some("Incorrect passphrase."));
+        if let Err(e) = st.store.record_failure(now) {
+            eprintln!("mcp: could not record failed attempt: {e}");
+            return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Server error. Try again later.");
+        }
+        return consent_page(StatusCode::UNAUTHORIZED, client, p, Some("Incorrect passphrase."));
     }
     let code = match st.store.issue_code(&p.client_id, &p.redirect_uri, &p.code_challenge) {
         Ok(c) => c,

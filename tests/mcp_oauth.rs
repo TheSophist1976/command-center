@@ -390,7 +390,7 @@ async fn happy_path_end_to_end() {
     let r = raw(app(&st), post_authorize(&auth_pairs(&id, CLAUDE_CB, &challenge_of(&ver), "a&b c"), PASS)).await;
     assert_eq!(r.status, StatusCode::FOUND);
     let loc = r.headers["location"].to_str().unwrap().to_string();
-    assert!(loc.starts_with(&format!("{CLAUDE_CB}?code=")) || loc.starts_with(&format!("{CLAUDE_CB}?")), "{loc}");
+    assert!(loc.starts_with(&format!("{CLAUDE_CB}?code=")), "{loc}");
     assert_eq!(query_param(&loc, "state").unwrap(), "a&b c");
     let code = query_param(&loc, "code").unwrap();
 
@@ -417,13 +417,14 @@ async fn consent_page_has_security_headers_and_describes_access() {
     let id = register(&st);
     let r = raw(app(&st), get_authorize(&auth_pairs(&id, CLAUDE_CB, &challenge_of(&verifier()), "s"))).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.headers["content-security-policy"], "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+    assert_eq!(r.headers["content-security-policy"], "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://claude.ai https://claude.com; frame-ancestors 'none'");
     assert_eq!(r.headers["x-frame-options"], "DENY");
     assert_eq!(r.headers["cache-control"], "no-store");
     assert_eq!(r.headers["referrer-policy"], "no-referrer");
     assert!(r.headers["content-type"].to_str().unwrap().starts_with("text/html"));
     assert!(r.body.contains("Claude"));
     assert!(r.body.contains("tasks"));
+    assert!(r.body.contains("You will be sent back only to the address shown above."));
     assert!(r.body.contains("type=\"password\""));
     assert!(!r.body.contains("<script"));
 }
@@ -645,4 +646,67 @@ async fn oversized_bodies_are_rejected() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     let r = raw(app(&st), post_authorize(&[("client_id", "x")], &big)).await;
     assert!(r.status.is_client_error());
+}
+
+fn failures_in_file(d: &tempfile::TempDir) -> usize {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(d.path().join("mcp-auth.json")).unwrap()).unwrap();
+    v["failures"].as_array().unwrap().len()
+}
+
+#[tokio::test]
+async fn successful_approvals_never_count_toward_lockout() {
+    let (d, st) = make();
+    st.store.set_passphrase(PASS).unwrap();
+    let id = register(&st);
+    let chal = challenge_of(&verifier());
+    let p = auth_pairs(&id, CLAUDE_CB, &chal, "s");
+    for _ in 0..6 {
+        assert_eq!(raw(app(&st), post_authorize(&p, PASS)).await.status, StatusCode::FOUND);
+    }
+    assert_eq!(failures_in_file(&d), 0);
+}
+
+#[tokio::test]
+async fn four_wrong_then_right_succeeds_and_five_wrong_then_right_is_locked() {
+    let (d, st) = make();
+    st.store.set_passphrase(PASS).unwrap();
+    let id = register(&st);
+    let chal = challenge_of(&verifier());
+    let p = auth_pairs(&id, CLAUDE_CB, &chal, "s");
+    for _ in 0..4 {
+        assert_eq!(raw(app(&st), post_authorize(&p, "nope nope nope")).await.status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(raw(app(&st), post_authorize(&p, PASS)).await.status, StatusCode::FOUND);
+    assert_eq!(failures_in_file(&d), 4);
+    assert_eq!(raw(app(&st), post_authorize(&p, "nope nope nope")).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(raw(app(&st), post_authorize(&p, PASS)).await.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn refresh_with_wrong_client_id_fails_and_token_still_works() {
+    let (_d, st) = make();
+    st.store.set_passphrase(PASS).unwrap();
+    let id = register(&st);
+    let other = register(&st);
+    let ver = verifier();
+    let code = get_code(&st, &id, &challenge_of(&ver)).await;
+    let v: Value = serde_json::from_str(&raw(app(&st), post_token(&code_exchange(&code, &id, &ver))).await.body).unwrap();
+    let rt = v["refresh_token"].as_str().unwrap();
+    let r = raw(app(&st), post_token(&[("grant_type", "refresh_token"), ("refresh_token", rt), ("client_id", &other)])).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(serde_json::from_str::<Value>(&r.body).unwrap(), json!({"error": "invalid_grant"}));
+    let ok = raw(app(&st), post_token(&[("grant_type", "refresh_token"), ("refresh_token", rt), ("client_id", &id)])).await;
+    assert_eq!(ok.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rerendered_401_page_escapes_hidden_fields() {
+    let (_d, st) = make();
+    st.store.set_passphrase(PASS).unwrap();
+    let id = register(&st);
+    let chal = challenge_of(&verifier());
+    let r = raw(app(&st), post_authorize(&auth_pairs(&id, CLAUDE_CB, &chal, "\"><script>alert(1)</script>"), "nope nope nope")).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(!r.body.contains("<script>"));
+    assert!(r.body.contains("value=\"&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;\""));
 }
