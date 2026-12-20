@@ -145,11 +145,80 @@ async fn register_allows_loopback_only_when_flag_set() {
     let ok = json!({"redirect_uris": ["http://localhost:8080/cb", "http://127.0.0.1/cb"]}).to_string();
     let (s, _) = register_with(&st.store, ok.as_bytes(), true);
     assert_eq!(s, StatusCode::CREATED);
-    let (s, _) = register_with(&st.store, ok.as_bytes(), false);
+    let (s, v) = register_with(&st.store, ok.as_bytes(), false);
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    let tricky = json!({"redirect_uris": ["http://localhost.evil.example/cb"]}).to_string();
-    let (s, _) = register_with(&st.store, tricky.as_bytes(), true);
+    assert_eq!(v["error"], "invalid_redirect_uri");
+}
+
+#[tokio::test]
+async fn register_rejects_redirect_bypass_attempts() {
+    let (_d, st) = make();
+    for uri in [
+        "https://claude.ai@evil.example/api/mcp/auth_callback",
+        "https://CLAUDE.AI/api/mcp/auth_callback",
+        "https://claude.ai./api/mcp/auth_callback",
+        "https://claude.ai:443/api/mcp/auth_callback",
+        "https://claude.ai/api/mcp/auth_callback?x=1",
+        "https://claude.ai/api/mcp/auth_callback#f",
+    ] {
+        for flag in [false, true] {
+            let (s, v) = register_with(&st.store, json!({"redirect_uris": [uri]}).to_string().as_bytes(), flag);
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(v["error"], "invalid_redirect_uri", "{uri}");
+        }
+    }
+    for uri in [
+        "http://localhost@evil.example/",
+        "http://127.0.0.1.evil.example/",
+        "http://localhost.evil.example/cb",
+        "http://localhost:/",
+        "http://localhost:99999/",
+        "http://localhost:80/cb#frag",
+    ] {
+        let (s, v) = register_with(&st.store, json!({"redirect_uris": [uri]}).to_string().as_bytes(), true);
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(v["error"], "invalid_redirect_uri", "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn register_rejects_too_many_redirect_uris_and_dedupes() {
+    let (_d, st) = make();
+    // 6 distinct URIs are impossible with only 2 allowed callbacks, so use loopback ports.
+    let many: Vec<String> = (0..6).map(|i| format!("http://localhost:{}/cb", 8000 + i)).collect();
+    let (s, v) = register_with(&st.store, json!({"redirect_uris": many}).to_string().as_bytes(), true);
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"], "invalid_redirect_uri");
+    // thousands of duplicates collapse to one
+    let dups: Vec<&str> = vec![CLAUDE_CB; 3000];
+    let (s, v) = register_with(&st.store, json!({"redirect_uris": dups}).to_string().as_bytes(), false);
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(v["redirect_uris"], json!([CLAUDE_CB]));
+    let stored = st.store.get_client(v["client_id"].as_str().unwrap()).unwrap();
+    assert_eq!(stored.redirect_uris, vec![CLAUDE_CB.to_string()]);
+}
+
+#[tokio::test]
+async fn register_rejects_oversized_body() {
+    let (_d, st) = make();
+    let big = json!({"redirect_uris": [CLAUDE_CB], "client_name": "a".repeat(20_000)}).to_string();
+    let (s, _) = send(app(&st), post_register(&big)).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn register_sanitizes_client_name() {
+    let (_d, st) = make();
+    let body = json!({"redirect_uris": [CLAUDE_CB], "client_name": format!("Cl\u{0007}au\nde{}", "x".repeat(300))}).to_string();
+    let (s, v) = register_with(&st.store, body.as_bytes(), false);
+    assert_eq!(s, StatusCode::CREATED);
+    let name = v["client_name"].as_str().unwrap();
+    assert_eq!(name.chars().count(), 200);
+    assert!(name.starts_with("Claudex"));
+    assert!(!name.chars().any(|c| c.is_control()));
+    let (s, v) = register_with(&st.store, json!({"redirect_uris": [CLAUDE_CB], "client_name": 5}).to_string().as_bytes(), false);
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"], "invalid_client_metadata");
 }
 
 #[tokio::test]
@@ -173,4 +242,30 @@ async fn register_caps_number_of_clients() {
     let (s, v) = send(app(&st), post_register(&body)).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(v["error"], "too_many_clients");
+    assert_eq!(count_clients(&_d), 20, "rejected registration was not persisted");
+}
+
+fn count_clients(d: &tempfile::TempDir) -> usize {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(d.path().join("mcp-auth.json")).unwrap()).unwrap();
+    v["clients"].as_array().unwrap().len()
+}
+
+#[test]
+fn concurrent_registrations_never_exceed_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp-auth.json");
+    let body = json!({"redirect_uris": [CLAUDE_CB]}).to_string();
+    let handles: Vec<_> = (0..30)
+        .map(|_| {
+            let (path, body) = (path.clone(), body.clone());
+            std::thread::spawn(move || register_with(&Store::open(&path), body.as_bytes(), false))
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let created = results.iter().filter(|(s, _)| *s == StatusCode::CREATED).count();
+    let capped: Vec<_> = results.iter().filter(|(s, _)| *s == StatusCode::TOO_MANY_REQUESTS).collect();
+    assert_eq!(created, 20);
+    assert_eq!(capped.len(), 10);
+    assert!(capped.iter().all(|(_, v)| v["error"] == "too_many_clients"));
+    assert_eq!(count_clients(&dir), 20);
 }

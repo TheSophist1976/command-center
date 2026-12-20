@@ -64,6 +64,9 @@ struct Data {
     failures: Vec<i64>,
 }
 
+/// Error returned by `register_client_capped` when the cap is hit.
+pub const CLIENT_CAP_REACHED: &str = "client cap reached";
+
 pub struct Store {
     path: PathBuf,
 }
@@ -220,20 +223,25 @@ impl Store {
     // -- clients --
 
     pub fn register_client(&self, redirect_uris: Vec<String>, name: Option<String>) -> Result<Client, String> {
+        self.register_client_capped(usize::MAX, redirect_uris, name)
+    }
+
+    /// Registers a client only if fewer than `max` exist, checked inside the same locked
+    /// load-modify-save. A full store yields `Err(CLIENT_CAP_REACHED)`.
+    pub fn register_client_capped(&self, max: usize, redirect_uris: Vec<String>, name: Option<String>) -> Result<Client, String> {
         if redirect_uris.is_empty() {
             return Err("At least one redirect URI is required.".to_string());
         }
         let client = Client { client_id: random_token()?, redirect_uris, name };
         let c = client.clone();
         self.update(|d| {
+            if d.clients.len() >= max {
+                return Err(CLIENT_CAP_REACHED.to_string());
+            }
             d.clients.push(c);
             Ok(())
         })?;
         Ok(client)
-    }
-
-    pub fn client_count(&self) -> usize {
-        self.read().clients.len()
     }
 
     pub fn get_client(&self, id: &str) -> Option<Client> {

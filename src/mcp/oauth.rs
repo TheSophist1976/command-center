@@ -3,17 +3,21 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
 use super::McpState;
-use super::store::Store;
+use super::store::{CLIENT_CAP_REACHED, Store};
 
 /// Registered clients allowed in total, so unauthenticated callers cannot grow the auth file forever.
 const MAX_CLIENTS: usize = 20;
+
+/// Most distinct redirect URIs one client may register.
+const MAX_REDIRECT_URIS: usize = 5;
+const MAX_BODY_BYTES: usize = 8 * 1024;
 
 const CLAUDE_CALLBACKS: [&str; 2] = [
     "https://claude.ai/api/mcp/auth_callback",
@@ -24,7 +28,7 @@ pub fn oauth_routes() -> Router<Arc<McpState>> {
     Router::new()
         .route("/.well-known/oauth-protected-resource", get(protected_resource))
         .route("/.well-known/oauth-authorization-server", get(authorization_server))
-        .route("/register", post(register))
+        .route("/register", post(register).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)))
 }
 
 fn base(state: &McpState) -> &str {
@@ -75,7 +79,7 @@ fn is_loopback_uri(uri: &str) -> bool {
         Some((h, p)) => (h, Some(p)),
         None => (authority, None),
     };
-    (host == "localhost" || host == "127.0.0.1") && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    (host == "localhost" || host == "127.0.0.1") && port.is_none_or(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok())
 }
 
 fn redirect_allowed(uri: &str, allow_local: bool) -> bool {
@@ -90,23 +94,26 @@ pub fn register_with(store: &Store, body: &[u8], allow_local: bool) -> (StatusCo
     let Some(list) = v.get("redirect_uris").and_then(Value::as_array) else {
         return err(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     };
-    let Some(uris) = list.iter().map(|u| u.as_str().map(str::to_string)).collect::<Option<Vec<_>>>() else {
+    let Some(mut uris) = list.iter().map(|u| u.as_str().map(str::to_string)).collect::<Option<Vec<_>>>() else {
         return err(StatusCode::BAD_REQUEST, "invalid_client_metadata");
     };
     let name = match v.get("client_name") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.chars().take(200).collect::<String>()),
+        Some(Value::String(s)) => Some(s.chars().filter(|c| !c.is_control()).take(200).collect::<String>()),
         Some(_) => return err(StatusCode::BAD_REQUEST, "invalid_client_metadata"),
     };
-    if uris.is_empty() || !uris.iter().all(|u| redirect_allowed(u, allow_local)) {
+    let mut seen = std::collections::HashSet::new();
+    uris.retain(|u| seen.insert(u.clone()));
+    if uris.is_empty() || uris.len() > MAX_REDIRECT_URIS || !uris.iter().all(|u| redirect_allowed(u, allow_local)) {
         return err(StatusCode::BAD_REQUEST, "invalid_redirect_uri");
     }
-    if store.client_count() >= MAX_CLIENTS {
-        return err(StatusCode::TOO_MANY_REQUESTS, "too_many_clients");
-    }
-    let client = match store.register_client(uris, name) {
+    let client = match store.register_client_capped(MAX_CLIENTS, uris, name) {
         Ok(c) => c,
-        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+        Err(e) if e == CLIENT_CAP_REACHED => return err(StatusCode::TOO_MANY_REQUESTS, "too_many_clients"),
+        Err(e) => {
+            eprintln!("mcp: client registration failed: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "server_error");
+        }
     };
     let mut out = json!({
         "client_id": client.client_id,
