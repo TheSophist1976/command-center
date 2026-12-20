@@ -10,7 +10,7 @@ pub const DEFAULT_PORT: u16 = 4289;
 const FUNNEL_URL: &str = "https://omarchy.tail431c5d.ts.net:8443";
 
 pub fn run(command: McpCommand) -> Result<(), String> {
-    let store = Store::open(&Store::default_path());
+    let store = Store::open(&Store::default_path()?);
     match command {
         McpCommand::SetPassphrase { passphrase } => {
             let pw = match passphrase {
@@ -31,7 +31,7 @@ pub fn run(command: McpCommand) -> Result<(), String> {
             Ok(())
         }
         McpCommand::Setup => {
-            print!("{}", setup_text());
+            print!("{}", setup_text(crate::config::read_config_value("mcp-public-url").as_deref()));
             Ok(())
         }
     }
@@ -78,7 +78,18 @@ fn status_report(store: &Store, url: Option<String>, now: i64) -> String {
     out
 }
 
-fn setup_text() -> String {
+fn setup_text(configured_url: Option<&str>) -> String {
+    let (url, note) = match check_public_url(configured_url) {
+        Ok(u) => (u, String::new()),
+        Err(why) => (
+            FUNNEL_URL.to_string(),
+            format!("(mcp-public-url is {}; using the suggested Funnel URL)\n\n", why),
+        ),
+    };
+    format!("{}{}", note, setup_body(&url))
+}
+
+fn setup_body(url: &str) -> String {
     format!(
         "Expose the MCP endpoint with Tailscale Funnel (run these yourself):\n\n  \
          task config set mcp-public-url {url}\n  \
@@ -88,7 +99,7 @@ fn setup_text() -> String {
          (the \"funnel\" node attribute), or the command above will be refused.\n\
          Also set a passphrase with `task mcp set-passphrase`; `task serve` starts the\n\
          listener only when both the passphrase and mcp-public-url are set.\n",
-        url = FUNNEL_URL,
+        url = url,
         port = DEFAULT_PORT
     )
 }
@@ -157,9 +168,19 @@ mod tests {
 
     #[test]
     fn setup_prints_commands_and_connector_url() {
-        let t = setup_text();
+        let t = setup_text(None);
         assert!(t.contains("tailscale funnel --bg --https=8443 http://127.0.0.1:4289"));
         assert!(t.contains("https://omarchy.tail431c5d.ts.net:8443/mcp"));
         assert!(t.contains("tailnet policy"));
+    }
+
+    #[test]
+    fn setup_uses_configured_url_for_connector() {
+        let t = setup_text(Some("https://other.example.net/"));
+        assert!(t.contains("  https://other.example.net/mcp\n"));
+        assert!(!t.contains("omarchy.tail431c5d.ts.net/mcp"));
+        let t = setup_text(Some("http://insecure"));
+        assert!(t.contains("must start with https://"));
+        assert!(t.contains("https://omarchy.tail431c5d.ts.net:8443/mcp"));
     }
 }

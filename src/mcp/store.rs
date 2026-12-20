@@ -6,7 +6,6 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
@@ -22,9 +21,6 @@ const LOCKOUT_WINDOW: i64 = 900;
 const LOCKOUT_FAILURES: usize = 5;
 /// Rotated-out refresh records are kept (for reuse detection) this long past access expiry.
 const RETIRED_KEEP: i64 = 30 * 24 * 3600;
-
-/// Serialises read-modify-write cycles within this process.
-static LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Client {
@@ -103,11 +99,31 @@ impl Store {
     }
 
     /// `mcp-auth.json` next to the config file (honors `TASK_CONFIG_FILE`).
-    pub fn default_path() -> PathBuf {
+    pub fn default_path() -> Result<PathBuf, String> {
         let dir = crate::config::config_path()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_default();
-        dir.join("mcp-auth.json")
+            .ok_or("Config directory unavailable on this platform".to_string())?;
+        Ok(dir.join("mcp-auth.json"))
+    }
+
+    /// Advisory lock on a sibling `mcp-auth.lock`, held until the returned file is dropped.
+    /// Works across processes (the CLI and `task serve`) and across handles in one process.
+    fn lock(&self, exclusive: bool) -> Result<fs::File, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {}", e))?;
+        }
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.path.with_extension("lock"))
+            .map_err(|e| format!("Failed to open MCP auth lock: {}", e))?;
+        let r = if exclusive { f.lock() } else { f.lock_shared() };
+        r.map_err(|e| format!("Failed to lock MCP auth file: {}", e))?;
+        Ok(f)
     }
 
     fn load(&self) -> Result<Data, String> {
@@ -124,7 +140,11 @@ impl Store {
             fs::create_dir_all(parent).map_err(|e| format!("Failed to create directory: {}", e))?;
         }
         let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
+        let tmp = self.path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            URL_SAFE_NO_PAD.encode(random_bytes::<6>()?)
+        ));
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -132,16 +152,23 @@ impl Store {
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| format!("Failed to write MCP auth file: {}", e))?;
-        f.write_all(json.as_bytes()).map_err(|e| format!("Failed to write MCP auth file: {}", e))?;
-        f.sync_all().map_err(|e| format!("Failed to write MCP auth file: {}", e))?;
+        let written = f
+            .write_all(json.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("Failed to write MCP auth file: {}", e));
         drop(f);
-        fs::rename(&tmp, &self.path).map_err(|e| format!("Failed to replace MCP auth file: {}", e))?;
-        Ok(())
+        let result = written.and_then(|_| {
+            fs::rename(&tmp, &self.path).map_err(|e| format!("Failed to replace MCP auth file: {}", e))
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Load, mutate, and save. The closure's `Err` aborts without saving.
     fn update<T>(&self, f: impl FnOnce(&mut Data) -> Result<T, String>) -> Result<T, String> {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock(true)?;
         let mut data = self.load()?;
         let out = f(&mut data)?;
         self.save(&data)?;
@@ -151,7 +178,7 @@ impl Store {
     /// Like `update`, but saves even when the closure returns `Err`
     /// (used where a failed attempt must still consume state).
     fn update_always<T>(&self, f: impl FnOnce(&mut Data) -> Result<T, String>) -> Result<T, String> {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock(true)?;
         let mut data = self.load()?;
         let out = f(&mut data);
         self.save(&data)?;
@@ -159,7 +186,7 @@ impl Store {
     }
 
     fn read(&self) -> Data {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(_guard) = self.lock(false) else { return Data::default() };
         self.load().unwrap_or_default()
     }
 
@@ -305,12 +332,13 @@ impl Store {
 
     // -- brute-force lockout --
 
-    pub fn record_failure(&self, now: i64) {
-        let _ = self.update(|d| {
+    /// Callers should fail closed when this errors: the lockout would not be enforced.
+    pub fn record_failure(&self, now: i64) -> Result<(), String> {
+        self.update(|d| {
             d.failures.retain(|f| *f > now - LOCKOUT_WINDOW);
             d.failures.push(now);
             Ok(())
-        });
+        })
     }
 
     pub fn locked_out(&self, now: i64) -> bool {
@@ -465,17 +493,81 @@ mod tests {
         let (_d, s) = store();
         let t = 1_000_000;
         for i in 0..4 {
-            s.record_failure(t + i);
+            s.record_failure(t + i).unwrap();
             assert!(!s.locked_out(t + i));
         }
-        s.record_failure(t + 4);
+        s.record_failure(t + 4).unwrap();
         assert!(s.locked_out(t + 5));
         assert!(!s.locked_out(t + 4 + 900));
     }
 
     #[test]
     fn default_path_is_next_to_config_file() {
-        let p = Store::default_path();
+        let p = Store::default_path().unwrap();
         assert_eq!(p.file_name().unwrap(), "mcp-auth.json");
+    }
+
+    #[test]
+    fn concurrent_handles_stay_valid_and_revoke_sticks() {
+        let (d, s) = store();
+        let path = d.path().join("mcp-auth.json");
+        let c = s.register_client(vec!["https://x/cb".into()], None).unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let (path, cid) = (path.clone(), c.client_id.clone());
+                std::thread::spawn(move || {
+                    let h = Store::open(&path);
+                    for _ in 0..15 {
+                        let code = h.issue_code(&cid, "https://x/cb", &challenge("v")).unwrap();
+                        let _ = h.redeem_code(&code, &cid, "https://x/cb", "v");
+                        h.record_failure(now()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let revoker = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let h = Store::open(&path);
+                for _ in 0..10 {
+                    h.revoke_all().unwrap();
+                }
+            })
+        };
+        for w in writers {
+            w.join().unwrap();
+        }
+        revoker.join().unwrap();
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path).unwrap()).unwrap();
+        s.revoke_all().unwrap();
+        assert_eq!(s.counts_at(now()), (0, 0));
+    }
+
+    #[test]
+    fn revoke_between_load_and_save_of_another_handle_is_not_undone() {
+        let (d, s) = store();
+        let path = d.path().join("mcp-auth.json");
+        let (_c, pair) = client_and_pair(&s);
+        let other = Store::open(&path);
+        let writer = std::thread::spawn(move || {
+            for _ in 0..30 {
+                let _ = other.record_failure(now());
+            }
+        });
+        s.revoke_all().unwrap();
+        writer.join().unwrap();
+        assert!(!s.verify_access(&pair.access_token));
+        assert_eq!(s.counts_at(now()), (0, 0));
+    }
+
+    #[test]
+    fn no_stray_temp_files_after_writes() {
+        let (d, s) = store();
+        s.set_passphrase("correct horse battery").unwrap();
+        let names: Vec<String> = fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| n == "mcp-auth.json" || n == "mcp-auth.lock"), "{:?}", names);
     }
 }
