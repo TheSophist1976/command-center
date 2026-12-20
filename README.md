@@ -322,6 +322,7 @@ Config is stored at `~/Library/Application Support/task-manager/config.md` (macO
 | `default-view` | Starting view: `due`, `no-due-date`, `recurring`, `notes` |
 | `group-by` | Default grouping: `agent`, `project`, `priority`, or `none` |
 | `columns` | Comma-separated column list: `id,status,priority,title,due,created,agent,tags,project` |
+| `mcp-public-url` | Public https URL of the remote MCP endpoint (see Remote MCP); the listener starts only when this and a passphrase are set |
 | `agent-<name>` | Agent profile — maps a name to a project directory |
 
 ```sh
@@ -387,6 +388,34 @@ cd .. && cargo run --release --bin task_server
 A thin strip along the top summarises agents (running means an open task in progress) and services (failing ones are surfaced), and opens the agent editor, the Services screen, Settings and the updater. On a phone the same two views are separate layouts: a stacked queue, a full-screen task you can swipe or step through, and a bottom sheet for status.
 
 Shortcuts (`/` or ⌘K for the command palette, which lists them all): `j`/`k` move, `Enter` marks done, `a` adds a task, `z` defers (Next), `f` toggles Focus (Next), `e d p t A E` edit a field, `T N W M Q Y X` set the due date, `[`/`]` change the filter and `G` the grouping (All tasks). The agent-waiting banner in the inspector is still placeholder data. No drag-and-drop or in-browser note editing yet.
+
+## Remote MCP (Claude Duet)
+
+`task serve` can also run a second listener (`127.0.0.1:4289`, override with `TASK_MCP_PORT`) that speaks MCP over Streamable HTTP with OAuth, so Claude Duet (claude.ai or the phone app) can use Command Center as a custom connector. It starts only when `mcp-public-url` is configured (https) and a passphrase is set; otherwise it stays off. It serves only `/mcp`, `/register`, `/authorize`, `/token` and the two `/.well-known/oauth-*` documents, never `/api` or the web UI, and rejects any `Host` other than the configured public host. Tools run through the same in-process web router as the web UI, so lifecycle rules apply. Duet acts as the human, not as an agent profile; agents keep using the `task` CLI.
+
+**Setup**
+
+1. `task mcp set-passphrase` (prompts; at least 12 characters).
+2. `task config set mcp-public-url https://omarchy.tail431c5d.ts.net:8443`, then restart `task serve`.
+3. Run `tailscale funnel --bg --https=8443 http://127.0.0.1:4289` (`task mcp setup` prints this and the connector URL). Funnel must be enabled for the node in the tailnet policy file; that is a one-time step for the tailnet owner.
+4. In Claude: Settings, Connectors, Add custom connector, URL `https://omarchy.tail431c5d.ts.net:8443/mcp`.
+5. Approve on the consent page by entering the passphrase.
+
+`task mcp status` shows whether the passphrase and URL are set, the number of registered clients and live access tokens, and whether the listener would start. `task mcp revoke` removes every token and registered client (the passphrase is kept).
+
+**Unconfirmed: the `:8443` port.** Claude's docs say the server must be reachable on port 443; whether a connector URL with an explicit `:8443` is accepted has not been confirmed. The existing tailnet-only `tailscale serve` owns 443 on this machine, so this setup uses 8443. If Claude rejects the port, the fallback is to move the existing `serve` off 443 or use a different hostname, which is the owner's decision.
+
+**Tools (16).** Read: `list_tasks`, `get_task`, `next_tasks`, `thread_show`, `list_notes`, `list_projects`, `list_people`, `service_runs`. Write: `add_task`, `edit_task` (also sets work status), `complete_task`, `reopen_task`, `thread_post` (answer, feedback, message or approve), `append_note`, `service_pause`, `service_resume`. There is no delete, no project or people editing, and no Todoist token access.
+
+**Security notes**
+
+- `/register` is open (Claude registers itself) but accepts only the redirect URIs `https://claude.ai/api/mcp/auth_callback` and `https://claude.com/api/mcp/auth_callback` (loopback only when `TASK_MCP_ALLOW_LOCAL_REDIRECT=1`), and at most 20 clients exist at once.
+- Wrong passphrases lock approvals out after 5 failures in 15 minutes. The counter is global, so anyone who can reach `/authorize` with a registered `client_id` (registration is open) can keep the owner locked out by guessing wrongly. This is a known design caveat. `task mcp status` does not show lockout state.
+- `GET` and `DELETE` on `/mcp` return 405 without checking the bearer token.
+- The consent page's `form-action` CSP is widened to claude.ai and claude.com so the post-approval redirect works.
+- Access tokens last 1 hour; refresh tokens rotate.
+
+Smoke test against a built binary: `tests/mcp_smoke.sh` (uses `$TASK_BIN`, default `target/debug/task`).
 
 ## Running Tests
 

@@ -288,3 +288,7 @@ task project delete <name>
 - **Never guess or hand-construct a task id** — always use the id the CLI reports back to you (from `add`, `list`, or `show`).
 - **Never edit `tasks.db` with a text editor or by hand** — it's a SQLite database, not a text file; use the CLI for every read and write.
 - **Never treat a work status as equivalent to `task done`** — they're independent fields. Set `work_status` to keep the human informed; marking a task done is the human's move.
+
+## Remote MCP (Claude Duet)
+
+`task serve` can expose a remote, OAuth-protected MCP endpoint so Claude Duet (the human's phone/web Claude) can read and work tasks: list, show, next, threads, notes, projects, people, service runs, add, edit (including work status), complete, reopen, thread posts (answer, feedback, message, approve), note append, and service pause/resume. Duet acts as the human, not as an agent profile; it cannot delete tasks. This is set up and revoked by the human with `task mcp` (`set-passphrase`, `status`, `revoke`, `setup`). **Agents should keep using the `task` CLI as described above**; nothing in this document changes for them.

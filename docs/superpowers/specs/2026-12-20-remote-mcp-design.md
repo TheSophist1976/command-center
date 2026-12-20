@@ -1,6 +1,6 @@
 # Remote MCP server for Claude Duet — design
 
-Status: **awaiting approval**
+Status: **implemented** (corrected to match the built code)
 
 ## Intent and why
 
@@ -92,9 +92,10 @@ Reaching the internet: **Tailscale Funnel** (Mark's choice).
 ### Auth
 
 - OAuth 2.1 authorization code with PKCE (S256 only), dynamic client
-  registration, refresh tokens. Redirect URIs restricted to Claude's callback
-  `https://claude.ai/api/mcp/auth_callback` (and the `claude.com` variant, see
-  "Open items").
+  registration, refresh tokens. `/register` accepts exactly the redirect URIs
+  `https://claude.ai/api/mcp/auth_callback` and
+  `https://claude.com/api/mcp/auth_callback`; loopback redirects only when
+  `TASK_MCP_ALLOW_LOCAL_REDIRECT=1`. At most 20 clients are registered.
 - `/authorize` shows a consent page that requires the passphrase. Wrong
   attempts are rate limited.
 - Passphrase stored as a salted hash; access and refresh tokens stored as
@@ -106,21 +107,24 @@ Reaching the internet: **Tailscale Funnel** (Mark's choice).
 ### MCP surface
 
 Hand-written JSON-RPC on the existing axum stack: `initialize`, `ping`,
-`tools/list`, `tools/call`. No new MCP dependency (my call; the surface is
+`tools/list`, `tools/call`, and the `notifications/initialized` notification
+(answered `202` with no body). `initialize` echoes `2025-03-26`, `2025-06-18` or
+`2025-11-25` and otherwise answers `2025-06-18`. No new MCP dependency (my call; the surface is
 small).
 
 Tools (read-only hint set on reads, destructive hint off on all):
 
 - Read: `list_tasks`, `get_task`, `next_tasks(agent)` (reuses `commands::next`
-  / `agent::queue_json`), `thread_show`, `list_notes`, `read_note`,
+  / `agent::queue_json`), `thread_show`, `list_notes`,
   `list_projects`, `list_people`, `service_runs(id)`.
 - Work: `add_task`, `edit_task` (also sets work status), `complete_task`,
   `reopen_task`, `thread_post(id, kind, text)` (kind: answer, feedback,
   message, approve), `append_note`, `service_pause(id)`, `service_resume(id)`.
 
 Duet acts as Mark, not as an agent profile: `done` is allowed, and
-`TASK_AGENT` is not used. Tool handlers call the same functions the HTTP API
-uses (`db.rs`, `lifecycle.rs`, `thread.rs`, `note.rs`), not the CLI.
+`TASK_AGENT` is not used. Tool handlers execute through the in-process web router (the same handlers
+the web UI hits, so `lifecycle.rs` rules apply), not the CLI. There is no
+`read_note` tool; notes are listed and appended to only.
 
 ### Docs
 
@@ -193,15 +197,14 @@ Unconfirmed:
 
 - **Protocol versions for the MCP wire protocol**: the docs name the three
   authorization spec versions above but do not state which `protocolVersion`
-  Claude sends in `initialize`. The plan echoes `2025-03-26` or `2025-06-18`
-  and otherwise answers `2025-06-18`; `2025-11-25` is not in the echo list, so
-  a client sending it gets `2025-06-18` (valid negotiation). Revisit if the
-  connector fails at `initialize`.
+  Claude sends in `initialize`. The built server echoes `2025-03-26`,
+  `2025-06-18` or `2025-11-25` and otherwise answers `2025-06-18`. Revisit if
+  the connector fails at `initialize`.
 - **`https://claude.com/api/mcp/auth_callback`**: a search-result summary of
   Anthropic's support article said Claude's callback may move to the `claude.com`
   host and that allowlists should include both. The developer docs fetched
   list only the `claude.ai` URL, and the support article page could not be
-  fetched. Plan: accept both exact strings; no other redirect URIs for Claude.
+  fetched. Built: both exact strings are accepted; no other redirect URIs for Claude.
 - **Funnel port 8443**: the docs say the server must be reachable "on port 443".
   Whether a connector URL with an explicit `:8443` port is accepted was not
   stated. If adding the connector fails, serve Funnel on 443 instead (which
