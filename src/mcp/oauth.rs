@@ -3,10 +3,13 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
+use axum::extract::rejection::{FormRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Form, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::McpState;
@@ -29,6 +32,11 @@ pub fn oauth_routes() -> Router<Arc<McpState>> {
         .route("/.well-known/oauth-protected-resource", get(protected_resource))
         .route("/.well-known/oauth-authorization-server", get(authorization_server))
         .route("/register", post(register).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)))
+        .route(
+            "/authorize",
+            get(authorize_page).post(authorize_submit).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route("/token", post(token).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)))
 }
 
 fn base(state: &McpState) -> &str {
@@ -126,4 +134,230 @@ pub fn register_with(store: &Store, body: &[u8], allow_local: bool) -> (StatusCo
         out["client_name"] = Value::String(n);
     }
     (StatusCode::CREATED, out)
+}
+
+// ---- /authorize ----
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct AuthParams {
+    response_type: String,
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    code_challenge_method: String,
+    state: Option<String>,
+    passphrase: String,
+}
+
+/// Serializes passphrase attempts so the lockout check and the recorded attempt cannot interleave.
+static ATTEMPT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Percent-encodes everything outside the RFC 3986 unreserved set.
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn page(status: StatusCode, body: String) -> Response {
+    let mut res = (status, body).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    res
+}
+
+fn shell(inner: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Command Center</title>\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<style>body{{font-family:system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem}}\
+input,button{{font:inherit;padding:.5rem;width:100%;box-sizing:border-box;margin:.5rem 0}}\
+.err{{color:#b00020}}</style></head><body>{inner}</body></html>"
+    )
+}
+
+fn error_page(status: StatusCode, msg: &str) -> Response {
+    page(status, shell(&format!("<h1>Command Center</h1><p class=\"err\">{}</p>", html_escape(msg))))
+}
+
+fn bad_request() -> Response {
+    error_page(StatusCode::BAD_REQUEST, "This authorization request is invalid.")
+}
+
+fn consent_page(status: StatusCode, client: &super::store::Client, p: &AuthParams, error: Option<&str>) -> Response {
+    let name = client.name.as_deref().filter(|n| !n.is_empty()).unwrap_or("An application");
+    let mut hidden = String::new();
+    let mut field = |k: &str, v: &str| hidden.push_str(&format!("<input type=\"hidden\" name=\"{}\" value=\"{}\">", k, html_escape(v)));
+    field("response_type", &p.response_type);
+    field("client_id", &p.client_id);
+    field("redirect_uri", &p.redirect_uri);
+    field("code_challenge", &p.code_challenge);
+    field("code_challenge_method", &p.code_challenge_method);
+    if let Some(s) = &p.state {
+        field("state", s);
+    }
+    let err = error.map(|e| format!("<p class=\"err\">{}</p>", html_escape(e))).unwrap_or_default();
+    let inner = format!(
+        "<h1>Authorize access</h1><p><strong>{}</strong> is asking to read and change your tasks in Command Center.</p>\
+<p>It will be sent to <code>{}</code>.</p>{err}\
+<form method=\"post\" action=\"/authorize\">{hidden}\
+<label>Passphrase<input type=\"password\" name=\"passphrase\" autocomplete=\"current-password\" autofocus required></label>\
+<button type=\"submit\">Approve</button></form>",
+        html_escape(name),
+        html_escape(&p.redirect_uri),
+    );
+    page(status, shell(&inner))
+}
+
+fn challenge_ok(c: &str) -> bool {
+    (43..=128).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// Validates the request against the store. Never redirects: every failure is a 400 page.
+fn validate(store: &Store, p: &AuthParams) -> Result<super::store::Client, Response> {
+    let client = store.get_client(&p.client_id).ok_or_else(bad_request)?;
+    let uri = &p.redirect_uri;
+    if !client.redirect_uris.iter().any(|u| u == uri) || uri.contains('#') || uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(bad_request());
+    }
+    if p.response_type != "code" || !challenge_ok(&p.code_challenge) || p.code_challenge_method != "S256" {
+        return Err(bad_request());
+    }
+    Ok(client)
+}
+
+async fn authorize_page(State(st): State<Arc<McpState>>, q: Result<Query<AuthParams>, QueryRejection>) -> Response {
+    let Ok(Query(p)) = q else { return bad_request() };
+    match validate(&st.store, &p) {
+        Ok(client) => consent_page(StatusCode::OK, &client, &p, None),
+        Err(r) => r,
+    }
+}
+
+async fn authorize_submit(State(st): State<Arc<McpState>>, f: Result<Form<AuthParams>, FormRejection>) -> Response {
+    let Ok(Form(p)) = f else { return bad_request() };
+    let client = match validate(&st.store, &p) {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    // Fail closed. Every attempt is recorded BEFORE the passphrase is evaluated, and a store
+    // error at any step is a deny. Attempts (not only failures) fill the 5-in-15-minutes window.
+    let _guard = ATTEMPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    if st.store.locked_out(now) {
+        return error_page(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again later.");
+    }
+    if let Err(e) = st.store.record_failure(now) {
+        eprintln!("mcp: could not record authorize attempt: {e}");
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Server error. Try again later.");
+    }
+    if !st.store.check_passphrase(&p.passphrase) {
+        return consent_page(StatusCode::UNAUTHORIZED, &client, &p, Some("Incorrect passphrase."));
+    }
+    let code = match st.store.issue_code(&p.client_id, &p.redirect_uri, &p.code_challenge) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("mcp: could not issue code: {e}");
+            return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Server error. Try again later.");
+        }
+    };
+    let sep = if p.redirect_uri.contains('?') { '&' } else { '?' };
+    let mut loc = format!("{}{sep}code={}", p.redirect_uri, pct_encode(&code));
+    if let Some(s) = &p.state {
+        loc.push_str(&format!("&state={}", pct_encode(s)));
+    }
+    let Ok(loc) = HeaderValue::from_str(&loc) else {
+        return error_page(StatusCode::INTERNAL_SERVER_ERROR, "Server error. Try again later.");
+    };
+    let mut res = page(StatusCode::FOUND, String::new());
+    res.headers_mut().insert(header::LOCATION, loc);
+    res
+}
+
+// ---- /token ----
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct TokenParams {
+    grant_type: String,
+    code: String,
+    client_id: String,
+    redirect_uri: String,
+    code_verifier: String,
+    refresh_token: String,
+}
+
+fn token_response(status: StatusCode, body: Value) -> Response {
+    let mut h = HeaderMap::new();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(HeaderName::from_static("pragma"), HeaderValue::from_static("no-cache"));
+    (status, h, Json(body)).into_response()
+}
+
+fn token_error(code: &str) -> Response {
+    token_response(StatusCode::BAD_REQUEST, json!({ "error": code }))
+}
+
+async fn token(State(st): State<Arc<McpState>>, f: Result<Form<TokenParams>, FormRejection>) -> Response {
+    let Ok(Form(p)) = f else { return token_error("invalid_request") };
+    if p.grant_type.is_empty() {
+        return token_error("invalid_request");
+    }
+    let result = match p.grant_type.as_str() {
+        "authorization_code" => {
+            if [&p.code, &p.client_id, &p.redirect_uri, &p.code_verifier].iter().any(|v| v.is_empty()) {
+                return token_error("invalid_request");
+            }
+            st.store.redeem_code(&p.code, &p.client_id, &p.redirect_uri, &p.code_verifier)
+        }
+        "refresh_token" => {
+            if p.refresh_token.is_empty() || p.client_id.is_empty() {
+                return token_error("invalid_request");
+            }
+            st.store.refresh(&p.refresh_token, &p.client_id)
+        }
+        _ => return token_error("unsupported_grant_type"),
+    };
+    match result {
+        Ok(t) => token_response(
+            StatusCode::OK,
+            json!({
+                "access_token": t.access_token,
+                "token_type": "Bearer",
+                "expires_in": t.expires_in,
+                "refresh_token": t.refresh_token,
+            }),
+        ),
+        // Never reveal why a code or token failed (store I/O errors are denied the same way).
+        Err(_) => token_error("invalid_grant"),
+    }
 }
