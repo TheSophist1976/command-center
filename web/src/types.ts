@@ -30,6 +30,8 @@ export interface Task {
   delegate?: string;
   /** `YYYY-MM-DD`: when to check back with the delegate. */
   follow_up?: string;
+  /** `YYYY-MM-DD`: when the task is actually due. Separate from `due_date`, the target date. */
+  deadline?: string;
   effort?: Effort;
   work_status?: 'todo' | 'in-progress' | 'waiting-for-review' | 'changes-requested' | 'needs-input' | 'complete' | 'failing';
   kind?: 'task' | 'service';

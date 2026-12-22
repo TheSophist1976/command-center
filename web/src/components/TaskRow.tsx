@@ -1,6 +1,6 @@
-import { AlertTriangle, CalendarOff, Repeat, UserX } from 'lucide-react';
+import { AlertTriangle, CalendarClock, CalendarOff, Repeat, UserX } from 'lucide-react';
 import type { Task } from '../types';
-import { isOverdue } from '../dueWindow';
+import { isDeadlineOverdue, isOverdue } from '../dueWindow';
 import { createdLabel, dueColor, dueLabel, timestampLabel } from '../taskFormat';
 import { DoneCheck, PriorityBadge, QuadrantBadge, StatusPill } from './Badges';
 import { COL } from '../styles';
@@ -66,6 +66,19 @@ export function TaskRow({ task: t, today, selected, onSelect, onToggleDone }: Ta
           {t.title}
         </span>
         {t.quadrant && <QuadrantBadge quadrant={t.quadrant} compact />}
+        {t.deadline && (
+          <span
+            title={`Deadline ${t.deadline}`}
+            data-overdue={isDeadlineOverdue(t, today)}
+            style={{
+              display: 'flex', alignItems: 'center', gap: 4, flex: 'none', fontFamily: 'var(--font-mono)', fontSize: 11.5,
+              color: isDeadlineOverdue(t, today) ? 'var(--danger)' : 'var(--fg-4)',
+            }}
+          >
+            <CalendarClock size={12} />
+            {t.deadline.slice(5)}
+          </span>
+        )}
       </span>
       <span
         title={t.due_date ?? 'No due date'}

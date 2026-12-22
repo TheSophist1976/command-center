@@ -13,6 +13,7 @@ import { NotesSection } from './NotesSection';
 import { ConvertToService } from './ConvertToService';
 import { PriorityBadge, StatusPill } from './Badges';
 import { sectionLabelStyle } from '../styles';
+import { isDeadlineOverdue } from '../dueWindow';
 import { projectMoveChanges } from '../projects';
 import { statusFor } from '../mockAgentStatus';
 import { QUADRANT_LABEL, WORK_STATUS_COLOR, WORK_STATUS_LABEL, dueLabelLong, timestampLabel } from '../taskFormat';
@@ -156,6 +157,18 @@ export function TaskDetail({
           value={task.delegate ?? ''}
           options={[{ value: '', label: 'Not delegated' }, ...people.map((p) => ({ value: p, label: p }))]}
           onSave={(v) => onEdit({ delegate: v })}
+        />
+      ),
+    },
+    {
+      label: 'Deadline',
+      node: (
+        <DatePicker
+          id="field-deadline"
+          allowPast
+          value={task.deadline ?? ''}
+          onSave={(v) => onEdit({ deadline: v })}
+          display={<span style={{ ...ellipsis, color: isDeadlineOverdue(task, today) ? 'var(--danger)' : undefined }}>{task.deadline ?? placeholder('Not set')}</span>}
         />
       ),
     },

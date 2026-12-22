@@ -182,6 +182,7 @@ export async function addTask(input: {
   quadrant?: string;
   delegate?: string;
   follow_up?: string;
+  deadline?: string;
 }): Promise<Task> {
   const task = await jsonOrThrow<Task>(
     await apiFetch('/api/tasks', {
@@ -194,7 +195,7 @@ export async function addTask(input: {
 }
 
 export async function editTask(id: number, changes: Partial<{
-  title: string; priority: string; due: string; project: string; tags: string; agent: string; description: string; instructions: string; effort: string; work_status: string; recurrence: string; kind: 'task' | 'service'; quadrant: string; delegate: string; follow_up: string;
+  title: string; priority: string; due: string; project: string; tags: string; agent: string; description: string; instructions: string; effort: string; work_status: string; recurrence: string; kind: 'task' | 'service'; quadrant: string; delegate: string; follow_up: string; deadline: string;
 }>): Promise<Task> {
   const task = await jsonOrThrow<Task>(
     await apiFetch(`/api/tasks/${id}`, {

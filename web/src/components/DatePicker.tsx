@@ -6,6 +6,8 @@ interface DatePickerProps {
   value: string; // 'YYYY-MM-DD' or ''
   onSave: (value: string) => void;
   display?: ReactNode;
+  /** Accept dates before today (a deadline can already have passed; a target date cannot). */
+  allowPast?: boolean;
 }
 
 function parseLocalDate(s: string): Date {
@@ -48,7 +50,7 @@ const smallButtonStyle: CSSProperties = {
   color: 'var(--fg-2)', fontSize: 12, padding: '5px 0', cursor: 'pointer',
 };
 
-export function DatePicker({ id, value, onSave, display }: DatePickerProps) {
+export function DatePicker({ id, value, onSave, display, allowPast }: DatePickerProps) {
   const [open, setOpen] = useState(false);
   const today = startOfToday();
   const selectedDate = value ? parseLocalDate(value) : null;
@@ -67,8 +69,8 @@ export function DatePicker({ id, value, onSave, display }: DatePickerProps) {
   }
 
   function choose(d: Date) {
-    // Tasks can't be given a due date in the past; the server rejects it too.
-    if (d < today) return;
+    // Target dates can't be in the past; the server rejects it too. Deadlines can.
+    if (d < today && !allowPast) return;
     onSave(formatLocalDate(d));
     setOpen(false);
   }
@@ -179,7 +181,7 @@ export function DatePicker({ id, value, onSave, display }: DatePickerProps) {
               const isToday = sameDay(d, today);
               const isSelected = !!selectedDate && sameDay(d, selectedDate);
               const isHighlighted = sameDay(d, highlighted);
-              const isPast = d < today;
+              const isPast = d < today && !allowPast;
               return (
                 <button
                   key={i}

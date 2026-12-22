@@ -14,6 +14,11 @@ export function isOverdue(t: Task, today: Date): boolean {
   return t.status === 'open' && !!t.due_date && parseDate(t.due_date) < today;
 }
 
+/** A deadline that has passed on a task that is still open. Independent of the target date. */
+export function isDeadlineOverdue(t: Task, today: Date): boolean {
+  return t.status === 'open' && !!t.deadline && parseDate(t.deadline) < today;
+}
+
 function parseDate(s: string): Date {
   const d = new Date(s + 'T00:00:00');
   d.setHours(0, 0, 0, 0);
