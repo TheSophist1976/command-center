@@ -4,6 +4,7 @@ import { isOverdue } from '../dueWindow';
 import { dueColor, dueLabel } from '../taskFormat';
 import { DoneCheck, PriorityBadge, StatusPill } from './Badges';
 import { SwipeableRow } from './SwipeableRow';
+import { DeadlineChip } from './DeadlineChip';
 
 interface MobileTaskRowProps {
   task: Task;
@@ -58,6 +59,7 @@ export function MobileTaskRow({ task: t, today, showAgent, swipeOpen, onSwipeOpe
         {t.work_status && <StatusPill status={t.work_status} />}
         {showAgent && t.agent && <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--fg-3)' }}>{t.agent}</span>}
         {open && !t.agent && <UserX size={14} color="var(--citrine)" aria-label="Needs an agent" />}
+        <DeadlineChip task={t} today={today} />
         <span style={{ flex: 1 }} />
         <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontFamily: 'var(--font-mono)', color: dueColor(t, today), fontWeight: overdue ? 700 : 400 }}>
           {overdue && <AlertTriangle size={12} color="var(--danger)" />}

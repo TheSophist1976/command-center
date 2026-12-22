@@ -5,6 +5,7 @@ import { SECTION_LABEL, bandOf, reasonFor, type Band, type QueueSection, type Se
 import { dueColor, dueLabel } from '../taskFormat';
 import { PriorityBadge } from './Badges';
 import { SwipeableRow } from './SwipeableRow';
+import { DeadlineChip } from './DeadlineChip';
 
 const SECTION_ICON: Record<Section, LucideIcon> = { needs: ListChecks, working: RefreshCw };
 const BAND_ICON: Record<Band, LucideIcon> = { review: Eye, input: HelpCircle, triage: Inbox, working: RefreshCw };
@@ -150,6 +151,7 @@ function QueueRow({ task: t, band, today, selected, deferred, mobile, projectCol
           <span style={{ ...chip, fontFamily: 'var(--font-mono)', color: 'var(--accent)' }}>{t.agent}</span>
         )}
         {t.due_date && <span style={{ ...chip, color: dueColor(t, today) }}>{dueLabel(t, today)}</span>}
+        <DeadlineChip task={t} today={today} />
         {/* Triage rows already say "no target date" in their reason line. */}
         {!t.due_date && band !== 'triage' && <span style={{ ...chip, color: 'var(--citrine)' }}>No target date</span>}
         {t.recurrence && <span title="Recurrence" style={chip}>↻ {t.recurrence}</span>}
