@@ -49,7 +49,7 @@ export function diffNotifications(prev: NotifySnapshot, tasks: Task[], today: Da
     } else if (needsYou && !human.has(t.id)) {
       out.push({ taskId: t.id, title: humanReason(t), body: `#${t.id} ${t.title}` });
     } else if (isOverdue(t, today) && !overdue.has(overdueKey(t))) {
-      out.push({ taskId: t.id, title: 'Task overdue', body: `#${t.id} ${t.title} (due ${t.due_date})` });
+      out.push({ taskId: t.id, title: 'Task overdue', body: `#${t.id} ${t.title} (target date ${t.due_date})` });
     }
   }
   return out;

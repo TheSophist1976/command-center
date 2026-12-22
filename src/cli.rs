@@ -100,7 +100,7 @@ pub enum Command {
         #[arg(short, long, default_value = "medium")]
         priority: String,
 
-        /// Due date: YYYY-MM-DD or weekday name (e.g. monday, fri)
+        /// Target date (when you plan to do the work): YYYY-MM-DD or weekday name (e.g. monday, fri)
         #[arg(short, long)]
         due: Option<String>,
 
@@ -159,7 +159,7 @@ pub enum Command {
         #[arg(long)]
         tag: Option<String>,
 
-        /// Only show tasks due on or before this date (YYYY-MM-DD)
+        /// Only show tasks with a target date on or before this date (YYYY-MM-DD)
         #[arg(long)]
         due_before: Option<String>,
 
@@ -189,6 +189,7 @@ pub enum Command {
         #[arg(short, long)]
         priority: Option<String>,
 
+        /// Target date (when you plan to do the work): YYYY-MM-DD or weekday name; a past date is rejected
         #[arg(short, long)]
         due: Option<String>,
 

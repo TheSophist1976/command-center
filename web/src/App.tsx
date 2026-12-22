@@ -50,19 +50,19 @@ const MOBILE_QUERY = '(max-width: 720px)';
 
 /** Quick due-date shortcuts: key → [label, offset from today, or null to clear]. */
 const QUICK_DUE: [string, string, ((today: Date) => Date) | null][] = [
-  ['T', 'Due today', (d) => d],
-  ['N', 'Due tomorrow', (d) => addDays(d, 1)],
-  ['W', 'Due +1 week', (d) => addDays(d, 7)],
-  ['M', 'Due +1 month', (d) => addMonths(d, 1)],
-  ['Q', 'Due +1 quarter', (d) => addMonths(d, 3)],
-  ['Y', 'Due +1 year', (d) => addMonths(d, 12)],
-  ['X', 'Clear due date', null],
+  ['T', 'Target today', (d) => d],
+  ['N', 'Target tomorrow', (d) => addDays(d, 1)],
+  ['W', 'Target +1 week', (d) => addDays(d, 7)],
+  ['M', 'Target +1 month', (d) => addMonths(d, 1)],
+  ['Q', 'Target +1 quarter', (d) => addMonths(d, 3)],
+  ['Y', 'Target +1 year', (d) => addMonths(d, 12)],
+  ['X', 'Clear target date', null],
 ];
 
 /** Inspector field shortcuts: key → [label, element id to click]. */
 const FIELD_KEYS: [string, string, string][] = [
   ['e', 'Edit title', 'field-title'],
-  ['d', 'Edit due date', 'field-due'],
+  ['d', 'Edit target date', 'field-due'],
   ['p', 'Edit priority', 'field-priority'],
   ['t', 'Edit tags', 'field-tags'],
   ['A', 'Edit agent', 'field-agent'],
@@ -919,7 +919,7 @@ export default function App() {
               }}
             />
             {nextOrder.length > 0 && (
-              <div style={{ padding: 16, textAlign: 'center', fontSize: 12, color: 'var(--fg-5)' }}>Swipe right to complete · left to set a due date</div>
+              <div style={{ padding: 16, textAlign: 'center', fontSize: 12, color: 'var(--fg-5)' }}>Swipe right to complete · left to set a target date</div>
             )}
             </>
           ) : (
@@ -951,7 +951,7 @@ export default function App() {
               {filteredTasks.length === 0 ? (
                 <EmptyState title={query ? 'No matches.' : filterItem.empty[0]} body={query ? '' : filterItem.empty[1]} padding="72px 32px" />
               ) : (
-                <div style={{ padding: 16, textAlign: 'center', fontSize: 12, color: 'var(--fg-5)' }}>Swipe right to complete · left to set a due date</div>
+                <div style={{ padding: 16, textAlign: 'center', fontSize: 12, color: 'var(--fg-5)' }}>Swipe right to complete · left to set a target date</div>
               )}
             </>
           )}
@@ -1137,7 +1137,7 @@ export default function App() {
                 <span style={{ width: COL.status, flex: 'none' }}>Status</span>
                 <span style={{ width: COL.agent, flex: 'none' }}>Agent</span>
                 <span style={{ flex: 1 }}>Task</span>
-                <span style={{ width: COL.due, flex: 'none' }}>Due</span>
+                <span style={{ width: COL.due, flex: 'none' }}>Target</span>
                 <span style={{ width: COL.created, flex: 'none' }}>Created</span>
                 <span style={{ width: COL.effort, flex: 'none' }}>Effort</span>
               </div>

@@ -14,10 +14,10 @@ export interface FilterItem {
 
 export const DUE_WINDOW_ITEMS: FilterItem[] = [
   { value: 'day', label: 'Today', icon: Sun, empty: ['Nothing due today.', 'Pull something forward from This week, or add a task.'] },
-  { value: 'week', label: 'This week', icon: CalendarDays, empty: ['Nothing due this week.', 'Tasks with a due date this week show up here.'] },
+  { value: 'week', label: 'This week', icon: CalendarDays, empty: ['Nothing due this week.', 'Tasks with a target date this week show up here.'] },
   { value: 'month', label: 'This month', icon: CalendarDays, empty: ['Nothing due this month.', ''] },
   { value: 'year', label: 'This year', icon: CalendarDays, empty: ['Nothing due this year.', ''] },
-  { value: 'no-due-date', label: 'No due date', icon: HelpCircle, empty: ['Every task has a due date.', ''] },
+  { value: 'no-due-date', label: 'No target date', icon: HelpCircle, empty: ['Every task has a target date.', ''] },
   { value: 'recurring', label: 'Recurring', icon: Repeat, empty: ['No recurring tasks.', 'Set Recurrence on a task (e.g. weekly:fri) to repeat it.'] },
   { value: 'all-tasks', label: 'All tasks', icon: CalendarDays, empty: ['No tasks yet.', 'Add your first task.'] },
 ];

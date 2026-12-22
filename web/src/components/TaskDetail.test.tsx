@@ -20,6 +20,7 @@ function detail(task = makeTask({}), onEdit = vi.fn()) {
 describe('TaskDetail dates', () => {
   it('offers a Deadline field showing the task\'s deadline', () => {
     detail(makeTask({ due_date: '2026-12-20', deadline: '2026-12-30' }));
+    expect(screen.getByText('Target date')).toBeInTheDocument();
     expect(screen.getByText('Deadline')).toBeInTheDocument();
     expect(screen.getByText('2026-12-30')).toBeInTheDocument();
   });

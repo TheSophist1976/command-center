@@ -61,7 +61,7 @@ export function MobileTaskRow({ task: t, today, showAgent, swipeOpen, onSwipeOpe
         <span style={{ flex: 1 }} />
         <span style={{ display: 'flex', alignItems: 'center', gap: 4, fontFamily: 'var(--font-mono)', color: dueColor(t, today), fontWeight: overdue ? 700 : 400 }}>
           {overdue && <AlertTriangle size={12} color="var(--danger)" />}
-          {open && !t.due_date && <CalendarOff size={13} color="var(--citrine)" aria-label="Needs a due date" />}
+          {open && !t.due_date && <CalendarOff size={13} color="var(--citrine)" aria-label="Needs a target date" />}
           {dueLabel(t, today)}
           {t.recurrence && <Repeat size={12} color="var(--fg-4)" aria-label={t.recurrence} />}
         </span>

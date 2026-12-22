@@ -46,7 +46,7 @@ export function TaskRow({ task: t, today, selected, onSelect, onToggleDone }: Ta
           <span title="Needs an agent" style={{ display: 'flex' }}><UserX size={14} color="var(--citrine)" /></span>
         )}
         {open && !t.due_date && (
-          <span title="Needs a due date" style={{ display: 'flex' }}><CalendarOff size={14} color="var(--citrine)" /></span>
+          <span title="Needs a target date" style={{ display: 'flex' }}><CalendarOff size={14} color="var(--citrine)" /></span>
         )}
       </span>
       <span style={{ width: COL.status, flex: 'none' }}>
@@ -81,7 +81,7 @@ export function TaskRow({ task: t, today, selected, onSelect, onToggleDone }: Ta
         )}
       </span>
       <span
-        title={t.due_date ?? 'No due date'}
+        title={t.due_date ?? 'No target date'}
         style={{
           width: COL.due, flex: 'none', display: 'flex', alignItems: 'center', gap: 6, fontFamily: 'var(--font-mono)', fontSize: 12.5,
           color: dueColor(t, today), fontWeight: overdue ? 700 : 400, whiteSpace: 'nowrap',

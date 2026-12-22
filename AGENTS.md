@@ -28,7 +28,7 @@ task next              # tasks you should work now, in order, one line each
 task next --json       # the full queue: your instructions, your memory, and every task with its notes
 ```
 
-`task next` uses `TASK_AGENT` (or the working directory) unless you pass `--agent <name>`, and `--limit N` caps the list. It applies the selection rules for you: only open tasks assigned to you; it **skips** tasks at `waiting-for-review` (already handed back), tasks at `needs-input` (blocked on the human), and recurring tasks that are not due yet; it orders by due date (earliest first, undated last) and then priority.
+`task next` uses `TASK_AGENT` (or the working directory) unless you pass `--agent <name>`, and `--limit N` caps the list. It applies the selection rules for you: only open tasks assigned to you; it **skips** tasks at `waiting-for-review` (already handed back), tasks at `needs-input` (blocked on the human), and recurring tasks that are not due yet; it orders by target date (`due`, earliest first, undated last) and then priority.
 
 Each task in the JSON has a `pickup` value telling you why it is there:
 
@@ -150,17 +150,19 @@ Do not rewrite a task's instructions yourself — the human owns them. If they a
 ### Adding a task
 
 ```bash
-task add "Task title" --priority high --due 2026-03-15 --project Work --tags frontend,auth --agent command-center --description "Optional longer description" --instructions "Optional: what to do for this task"
+task add "Task title" --priority high --due 2026-03-15 --deadline 2026-03-31 --project Work --tags frontend,auth --agent command-center --description "Optional longer description" --instructions "Optional: what to do for this task"
 ```
 
-Only `title` is required; `--priority` defaults to `medium`. `--due` takes `YYYY-MM-DD` or a weekday name (next future occurrence); a date before today is rejected with an error, here and in `task edit`. The id is assigned automatically — it will be printed in the output (`Created task 12: Task title`).
+Only `title` is required; `--priority` defaults to `medium`. `--due` sets the task's **target date**: when the human plans to do the work (the flag keeps its old name; the UI calls it "Target date"). It takes `YYYY-MM-DD` or a weekday name (next future occurrence); a date before today is rejected with an error, here and in `task edit`.
+
+`--deadline` sets the task's optional **deadline**: when the task is actually due. It is a separate date from the target date, takes the same formats, and **may be in the past**. `task edit <id> --deadline ""` clears it. The deadline never changes `task next` ordering, recurrence or the review hand-off, and a recurring task's next occurrence starts without one. `task show` prints it as `deadline: YYYY-MM-DD`. It is not a key in the legacy `tasks.md` file. The id is assigned automatically — it will be printed in the output (`Created task 12: Task title`).
 
 If the task's `--project` has a **default agent** and you do not pass `--agent`, the task is assigned to that agent. An explicit `--agent` always wins.
 
 ### Editing a task
 
 ```bash
-task edit <id> --priority critical --due 2026-04-01
+task edit <id> --priority critical --due 2026-04-01 --deadline 2026-04-15
 ```
 
 Only the fields you pass are changed. `updated` is set automatically.

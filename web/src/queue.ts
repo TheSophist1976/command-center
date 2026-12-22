@@ -120,7 +120,7 @@ export function reasonFor(task: Task, band: Band): string {
       return 'Waiting for your answer';
     case 'triage': {
       const reasons = [!task.agent ? 'Needs an agent' : 'Assigned to you'];
-      if (!task.due_date) reasons.push('no due date');
+      if (!task.due_date) reasons.push('no target date');
       return reasons.join(' · ');
     }
     case 'working':

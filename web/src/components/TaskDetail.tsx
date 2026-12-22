@@ -124,7 +124,7 @@ export function TaskDetail({
 
   const gridFields: { label: string; node: ReactNode }[] = [
     {
-      label: 'Due',
+      label: 'Target date',
       node: (
         <DatePicker
           id="field-due"

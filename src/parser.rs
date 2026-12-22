@@ -296,9 +296,9 @@ pub fn parse_due_date_input(s: &str, today: NaiveDate) -> Option<NaiveDate> {
 /// Same accepted forms as [`parse_due_date_input`]. Today itself is allowed.
 pub fn parse_new_due_date(s: &str, today: NaiveDate) -> Result<NaiveDate, String> {
     let d = parse_due_date_input(s, today)
-        .ok_or_else(|| format!("Invalid due date: '{}'. Use YYYY-MM-DD or a weekday name.", s))?;
+        .ok_or_else(|| format!("Invalid target date: '{}'. Use YYYY-MM-DD or a weekday name.", s))?;
     if d < today {
-        return Err(format!("Due date {} is in the past.", d.format("%Y-%m-%d")));
+        return Err(format!("Target date {} is in the past.", d.format("%Y-%m-%d")));
     }
     Ok(d)
 }
@@ -821,7 +821,7 @@ Some description here.
     #[test]
     fn test_new_due_rejects_invalid() {
         let err = parse_new_due_date("soon", tue()).unwrap_err();
-        assert!(err.contains("Invalid due date"), "{}", err);
+        assert!(err.contains("Invalid target date"), "{}", err);
     }
 
     // -- Effort field tests --

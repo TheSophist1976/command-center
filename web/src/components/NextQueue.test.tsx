@@ -49,7 +49,7 @@ describe('NextQueue', () => {
     setup();
     expect(screen.getByText('Ready for your review')).toBeInTheDocument();
     expect(screen.getByText('Waiting for your answer')).toBeInTheDocument();
-    expect(screen.getByText('Needs an agent · no due date')).toBeInTheDocument();
+    expect(screen.getByText('Needs an agent · no target date')).toBeInTheDocument();
   });
 
   it('keeps the Agents working band folded until it is opened', async () => {

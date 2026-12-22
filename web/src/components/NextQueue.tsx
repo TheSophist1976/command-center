@@ -150,8 +150,8 @@ function QueueRow({ task: t, band, today, selected, deferred, mobile, projectCol
           <span style={{ ...chip, fontFamily: 'var(--font-mono)', color: 'var(--accent)' }}>{t.agent}</span>
         )}
         {t.due_date && <span style={{ ...chip, color: dueColor(t, today) }}>{dueLabel(t, today)}</span>}
-        {/* Triage rows already say "no due date" in their reason line. */}
-        {!t.due_date && band !== 'triage' && <span style={{ ...chip, color: 'var(--citrine)' }}>No due date</span>}
+        {/* Triage rows already say "no target date" in their reason line. */}
+        {!t.due_date && band !== 'triage' && <span style={{ ...chip, color: 'var(--citrine)' }}>No target date</span>}
         {t.recurrence && <span title="Recurrence" style={chip}>↻ {t.recurrence}</span>}
         {t.project && (
           <span style={{ ...chip, display: 'inline-flex', alignItems: 'center', gap: 5 }}>

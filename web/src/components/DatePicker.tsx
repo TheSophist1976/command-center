@@ -146,7 +146,7 @@ export function DatePicker({ id, value, onSave, display, allowPast }: DatePicker
   return (
     <div ref={containerRef} style={{ position: 'relative' }}>
       <div id={id} onClick={openPicker} style={{ cursor: 'pointer', minHeight: 20 }} title="Click to pick a date">
-        {display ?? (value || <span style={{ color: 'var(--fg-5)' }}>No due date</span>)}
+        {display ?? (value || <span style={{ color: 'var(--fg-5)' }}>No target date</span>)}
       </div>
       {open && (
         <div

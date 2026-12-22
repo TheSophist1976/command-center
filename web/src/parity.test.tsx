@@ -36,13 +36,13 @@ beforeEach(() => {
 describe('keyboard shortcuts keep working on the Next view', () => {
   it.each([
     ['T', 0], ['N', 1], ['W', 7],
-  ])('%s sets the due date relative to today', async (key, days) => {
+  ])('%s sets the target date relative to today', async (key, days) => {
     await renderNext();
     await userEvent.keyboard(key);
     await waitFor(() => expect(api.patches).toEqual([{ id: 1, body: { due: formatLocalDate(addDays(today, days)) } }]));
   });
 
-  it('X clears the due date', async () => {
+  it('X clears the target date', async () => {
     await renderNext();
     await userEvent.keyboard('X');
     await waitFor(() => expect(api.patches).toEqual([{ id: 1, body: { due: '' } }]));
@@ -54,7 +54,7 @@ describe('keyboard shortcuts keep working on the Next view', () => {
     expect(await screen.findByDisplayValue('Ship release')).toBeInTheDocument();
   });
 
-  it('d opens the due date picker even though the field sits in the folded details', async () => {
+  it('d opens the target date picker even though the field sits in the folded details', async () => {
     await renderNext();
     expect(docked().querySelector('details')).not.toHaveAttribute('open');
     await userEvent.keyboard('d');
@@ -147,7 +147,7 @@ describe('deferring', () => {
 });
 
 describe('queue rows carry what the old rows flagged', () => {
-  it('shows a missing due date and a recurrence on tasks that are not in triage', async () => {
+  it('shows a missing target date and a recurrence on tasks that are not in triage', async () => {
     api = installFakeApi({
       tasks: [
         makeTask({ id: 1, title: 'Needs a date', agent: 'Vault', work_status: 'waiting-for-review', due_date: undefined }),
@@ -157,7 +157,7 @@ describe('queue rows carry what the old rows flagged', () => {
     });
     render(<App />);
     await screen.findByRole('region', { name: 'Needs you' });
-    expect(queueRow('Needs a date')).toHaveTextContent('No due date');
+    expect(queueRow('Needs a date')).toHaveTextContent('No target date');
     expect(queueRow('Repeats weekly')).toHaveTextContent('weekly:fri');
   });
 });

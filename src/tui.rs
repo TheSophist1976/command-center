@@ -308,8 +308,8 @@ impl View {
 
     fn display_name(&self) -> &str {
         match self {
-            View::Due => "Due",
-            View::NoDueDate => "No Due Date",
+            View::Due => "Target",
+            View::NoDueDate => "No Target Date",
             View::Recurring => "Recurring",
             View::Notes => "Notes",
         }
@@ -1571,7 +1571,7 @@ fn handle_normal(app: &mut App, key: KeyCode) -> Result<bool, String> {
                     task.due_date = None;
                     task.updated = Some(Utc::now());
                     app.save()?;
-                    app.status_message = Some("Due date cleared".to_string());
+                    app.status_message = Some("Target date cleared".to_string());
                 } else {
                     let date = match key {
                         KeyCode::Char('T') => Some(today),
@@ -1586,7 +1586,7 @@ fn handle_normal(app: &mut App, key: KeyCode) -> Result<bool, String> {
                         task.due_date = Some(d);
                         task.updated = Some(Utc::now());
                         app.save()?;
-                        app.status_message = Some(format!("Due: {}", d.format("%Y-%m-%d")));
+                        app.status_message = Some(format!("Target date: {}", d.format("%Y-%m-%d")));
                     }
                 }
             }
@@ -2605,7 +2605,7 @@ fn header_title(view_label: &str, active_filter_summary: Option<&str>) -> String
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
     let view_label = if app.view == View::Due {
-        format!("Due [{}]", app.due_window.label())
+        format!("Target [{}]", app.due_window.label())
     } else {
         app.view.display_name().to_string()
     };
@@ -2633,7 +2633,7 @@ mod header_tests {
 
     #[test]
     fn test_header_title_includes_version() {
-        let title = header_title("Due [Overdue]", None);
+        let title = header_title("Target [Overdue]", None);
         assert!(title.contains(env!("CARGO_PKG_VERSION")));
         assert!(title.starts_with(" task-manager v"));
     }
@@ -2873,7 +2873,7 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 ColumnId::Priority => hdr.push("Priority"),
                 ColumnId::Title => hdr.push("Title"),
                 ColumnId::Desc => hdr.push("Desc"),
-                ColumnId::Due => hdr.push("Due"),
+                ColumnId::Due => hdr.push("Target"),
                 ColumnId::Created => hdr.push("Created"),
                 ColumnId::Project => hdr.push("Project"),
                 ColumnId::Agent => hdr.push("Agent"),
@@ -2886,7 +2886,7 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         let mut hdr = vec!["ID", "Status", "Priority", "Title"];
         if show_desc { hdr.push("Desc"); }
-        if show_due { hdr.push("Due"); }
+        if show_due { hdr.push("Target"); }
         hdr.push("Created");
         if show_project { hdr.push("Project"); }
         if show_agent { hdr.push("Agent"); }
@@ -2966,11 +2966,11 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
             GroupBy::Project => "Project",
             GroupBy::Priority => "Priority",
             GroupBy::Effort => "Effort",
-            GroupBy::DueDate => "Due Date",
+            GroupBy::DueDate => "Target Date",
             GroupBy::None => unreachable!(),
         };
         // For DueDate grouping, None key label is "No Due Date" instead of "(none)"
-        let none_label = if group_by == GroupBy::DueDate { "No Due Date" } else { "(none)" };
+        let none_label = if group_by == GroupBy::DueDate { "No Target Date" } else { "(none)" };
         // Find the Fill(1) column index so the header text lands in the widest cell
         let fill_col_idx = {
             let mut idx = 0usize;
@@ -3115,10 +3115,16 @@ fn draw_table(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(table, area, &mut app.table_state);
 }
 
+/// The detail panel's two dates: the target date (`due_date`) and the optional deadline.
+fn detail_dates(task: &Task) -> String {
+    let fmt = |d: Option<NaiveDate>| d.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "(none)".to_string());
+    format!("Target date: {}  |  Deadline: {}", fmt(task.due_date), fmt(task.deadline))
+}
+
 fn draw_detail_panel(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(ref draft) = app.detail_draft {
         // Edit mode rendering
-        let field_labels = ["Title", "Description", "Priority", "Status", "Due Date", "Project", "Tags"];
+        let field_labels = ["Title", "Description", "Priority", "Status", "Target Date", "Project", "Tags"];
         let mut lines: Vec<Line> = Vec::new();
         for (i, label) in field_labels.iter().enumerate() {
             let value = match i {
@@ -3157,9 +3163,7 @@ fn draw_detail_panel(frame: &mut Frame, app: &App, area: Rect) {
             } else {
                 task.tags.join(", ")
             };
-            let due = task.due_date
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| "(none)".to_string());
+            let dates = detail_dates(task);
             let project = task.project.as_deref().unwrap_or("(none)");
             let recurrence_str = match &task.recurrence {
                 Some(r) => format_recurrence_display(r),
@@ -3183,12 +3187,12 @@ fn draw_detail_panel(frame: &mut Frame, app: &App, area: Rect) {
                 .unwrap_or_else(|| "(never)".to_string());
 
             format!(
-                "ID: {}  |  Status: {}  |  Priority: {}  |  Effort: {}  |  Due: {}  |  Project: {}\n\
+                "ID: {}  |  Status: {}  |  Priority: {}  |  Effort: {}  |  {}  |  Project: {}\n\
                  Title: {}\n\
                  Description: {}\n\
                  Tags: {}  |  Recurrence: {}  |  Note: {}  |  Agent: {}\n\
                  Created: {}  |  Updated: {}",
-                task.id, task.status, task.priority, effort_str, due, project,
+                task.id, task.status, task.priority, effort_str, dates, project,
                 task.title,
                 desc,
                 tags, recurrence_str, note_str, agent_str,
@@ -3692,11 +3696,11 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             } else if app.view == View::Notes {
                 " a:new  Enter:edit  d:delete  v:view  C:sessions  q:quit".to_string()
             } else if app.show_detail_panel {
-                " j/k:nav  Enter:edit  Space:toggle  a:add  d:due  f:filter  p:priority  e:title  t:tags  r:desc  R:recur  A:agent  E:effort  n:note  g:edit-note  V:view-note  v:view  Tab:close  q:quit".to_string()
+                " j/k:nav  Enter:edit  Space:toggle  a:add  d:target  f:filter  p:priority  e:title  t:tags  r:desc  R:recur  A:agent  E:effort  n:note  g:edit-note  V:view-note  v:view  Tab:close  q:quit".to_string()
             } else if app.view == View::Due {
-                " j/k:nav  Enter:toggle  a:add  d:due  T/N/W/M/Q/Y:due-quick  X:clr-due  f:filter  v:view  [/]:window  G:group  q:quit".to_string()
+                " j/k:nav  Enter:toggle  a:add  d:target  T/N/W/M/Q/Y:target-quick  X:clr-target  f:filter  v:view  [/]:window  G:group  q:quit".to_string()
             } else {
-                " j/k:nav  Enter:toggle  a:add  d:due  T/N/W/M/Q/Y:due-quick  X:clr-due  f:filter  p:priority  e:title  t:tags  r:desc  R:recur  A:agent  E:effort  n:note  g:edit-note  V:view-note  v:view  G:group  C:sessions  D:set-dir  Tab:details  ^r:reload  q:quit".to_string()
+                " j/k:nav  Enter:toggle  a:add  d:target  T/N/W/M/Q/Y:target-quick  X:clr-target  f:filter  p:priority  e:title  t:tags  r:desc  R:recur  A:agent  E:effort  n:note  g:edit-note  V:view-note  v:view  G:group  C:sessions  D:set-dir  Tab:details  ^r:reload  q:quit".to_string()
             }
         }
         Mode::Adding => {
@@ -3710,7 +3714,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             format!(" Filter (status:open priority:high tag:name): {}_ ", app.input_buffer)
         }
         Mode::EditingDue => {
-            format!(" Due date (YYYY-MM-DD, empty to clear): {}_ ", app.input_buffer)
+            format!(" Target date (YYYY-MM-DD, empty to clear): {}_ ", app.input_buffer)
         }
         Mode::Confirming => {
             if app.view == View::Notes {
@@ -4224,13 +4228,24 @@ mod tests {
     }
 
     #[test]
+    fn detail_dates_show_target_date_and_deadline() {
+        let mut t = make_task(None);
+        t.due_date = chrono::NaiveDate::from_ymd_opt(2099, 1, 2);
+        t.deadline = chrono::NaiveDate::from_ymd_opt(2099, 3, 4);
+        assert_eq!(detail_dates(&t), "Target date: 2099-01-02  |  Deadline: 2099-03-04");
+        t.due_date = None;
+        t.deadline = None;
+        assert_eq!(detail_dates(&t), "Target date: (none)  |  Deadline: (none)");
+    }
+
+    #[test]
     fn shift_t_sets_due_date_to_today() {
         let mut app = make_app_with_tmpfile(vec![make_task(None)]);
         let _ = handle_normal(&mut app, KeyCode::Char('T'));
         let today = Local::now().date_naive();
         assert_eq!(app.task_file.tasks[0].due_date, Some(today));
         assert!(app.task_file.tasks[0].updated.is_some());
-        assert!(app.status_message.as_ref().unwrap().starts_with("Due: "));
+        assert!(app.status_message.as_ref().unwrap().starts_with("Target date: "));
     }
 
     #[test]
@@ -4239,7 +4254,7 @@ mod tests {
         let _ = handle_normal(&mut app, KeyCode::Char('N'));
         let expected = Local::now().date_naive().checked_add_days(Days::new(1)).unwrap();
         assert_eq!(app.task_file.tasks[0].due_date, Some(expected));
-        assert!(app.status_message.as_ref().unwrap().starts_with("Due: "));
+        assert!(app.status_message.as_ref().unwrap().starts_with("Target date: "));
     }
 
     #[test]
@@ -4248,7 +4263,7 @@ mod tests {
         let _ = handle_normal(&mut app, KeyCode::Char('Y'));
         let expected = Local::now().date_naive().checked_add_months(Months::new(12)).unwrap();
         assert_eq!(app.task_file.tasks[0].due_date, Some(expected));
-        assert!(app.status_message.as_ref().unwrap().starts_with("Due: "));
+        assert!(app.status_message.as_ref().unwrap().starts_with("Target date: "));
     }
 
     #[test]
@@ -4257,7 +4272,7 @@ mod tests {
         let _ = handle_normal(&mut app, KeyCode::Char('W'));
         let expected = Local::now().date_naive().checked_add_days(Days::new(7)).unwrap();
         assert_eq!(app.task_file.tasks[0].due_date, Some(expected));
-        assert!(app.status_message.as_ref().unwrap().starts_with("Due: "));
+        assert!(app.status_message.as_ref().unwrap().starts_with("Target date: "));
     }
 
     #[test]
@@ -4266,7 +4281,7 @@ mod tests {
         let _ = handle_normal(&mut app, KeyCode::Char('M'));
         let expected = Local::now().date_naive().checked_add_months(Months::new(1)).unwrap();
         assert_eq!(app.task_file.tasks[0].due_date, Some(expected));
-        assert!(app.status_message.as_ref().unwrap().starts_with("Due: "));
+        assert!(app.status_message.as_ref().unwrap().starts_with("Target date: "));
     }
 
     #[test]
@@ -4275,7 +4290,7 @@ mod tests {
         let _ = handle_normal(&mut app, KeyCode::Char('Q'));
         let expected = Local::now().date_naive().checked_add_months(Months::new(3)).unwrap();
         assert_eq!(app.task_file.tasks[0].due_date, Some(expected));
-        assert!(app.status_message.as_ref().unwrap().starts_with("Due: "));
+        assert!(app.status_message.as_ref().unwrap().starts_with("Target date: "));
     }
 
     #[test]
@@ -4284,7 +4299,7 @@ mod tests {
         let mut app = make_app_with_tmpfile(vec![make_task(Some(today))]);
         let _ = handle_normal(&mut app, KeyCode::Char('X'));
         assert_eq!(app.task_file.tasks[0].due_date, None);
-        assert_eq!(app.status_message.as_ref().unwrap(), "Due date cleared");
+        assert_eq!(app.status_message.as_ref().unwrap(), "Target date cleared");
     }
 
     #[test]
@@ -4728,7 +4743,7 @@ mod tests {
         app.input_buffer = "notadate".to_string();
         let _ = handle_input(&mut app, KeyCode::Enter, InputAction::EditDue);
         assert_eq!(app.mode, Mode::EditingDue);
-        assert_eq!(app.status_message.as_deref(), Some("Invalid due date: 'notadate'. Use YYYY-MM-DD or a weekday name."));
+        assert_eq!(app.status_message.as_deref(), Some("Invalid target date: 'notadate'. Use YYYY-MM-DD or a weekday name."));
     }
 
     #[test]

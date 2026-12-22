@@ -67,7 +67,7 @@ export function MobileNewTaskSheet({ today, agentNames, onSubmit, onClose }: Mob
           }}
         />
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <span style={{ fontSize: 12, color: 'var(--fg-4)' }}>Due</span>
+          <span style={{ fontSize: 12, color: 'var(--fg-4)' }}>Target</span>
           <div className="no-scrollbar" style={{ display: 'flex', gap: 6, overflowX: 'auto' }}>
             {DUE_CHIPS.map((c) => (
               <button key={c.label} type="button" onClick={() => setDueDays(c.days)} style={chipStyle(dueDays === c.days)}>
@@ -87,7 +87,7 @@ export function MobileNewTaskSheet({ today, agentNames, onSubmit, onClose }: Mob
           </div>
         </div>
         <div style={{ fontSize: 12.5, color: willInbox ? 'var(--citrine)' : 'var(--teal)' }}>
-          {willInbox ? 'Will land in Inbox until it has a due date and an agent.' : 'Ready to go — skips the Inbox.'}
+          {willInbox ? 'Will land in Inbox until it has a target date and an agent.' : 'Ready to go — skips the Inbox.'}
         </div>
         <div style={{ display: 'flex', gap: 10 }}>
           <button
