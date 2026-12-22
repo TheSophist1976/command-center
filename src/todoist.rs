@@ -200,7 +200,7 @@ pub fn map_task(t: &TodoistTask, project_map: &HashMap<String, String>) -> Task 
         effort: None,
         work_status: None,
         kind: Default::default(),
-        paused: false, quadrant: None, delegate: None, follow_up: None,
+        paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
         instructions: None,
     }
 }

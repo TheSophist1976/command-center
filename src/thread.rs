@@ -472,7 +472,7 @@ mod tests {
             effort: None,
             work_status: ws,
             kind: TaskKind::Task,
-            paused: false, quadrant: None, delegate: None, follow_up: None,
+            paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
         }
     }
 

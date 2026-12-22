@@ -131,6 +131,8 @@ fn open_conn(path: &Path) -> Result<Connection, String> {
         .ok();
     conn.execute("ALTER TABLE tasks ADD COLUMN follow_up TEXT", [])
         .ok();
+    conn.execute("ALTER TABLE tasks ADD COLUMN deadline TEXT", [])
+        .ok();
     for col in [
         "description TEXT",
         "status TEXT NOT NULL DEFAULT 'active'",
@@ -216,6 +218,7 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<Task> {
     let quadrant_s: Option<String> = row.get(18)?;
     let delegate: Option<String> = row.get(19)?;
     let follow_up_s: Option<String> = row.get(20)?;
+    let deadline_s: Option<String> = row.get(21)?;
 
     Ok(Task {
         id,
@@ -243,13 +246,14 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<Task> {
         quadrant: quadrant_s.and_then(|s| Quadrant::from_str(&s).ok()),
         delegate,
         follow_up: follow_up_s.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
+        deadline: deadline_s.and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()),
     })
 }
 
 fn insert_task_row(conn: &Connection, t: &Task) -> Result<(), String> {
     conn.execute(
-        "INSERT INTO tasks (id, title, status, priority, tags, created, updated, description, due_date, project, recurrence, notes, agent, effort, work_status, instructions, kind, paused, quadrant, delegate, follow_up)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        "INSERT INTO tasks (id, title, status, priority, tags, created, updated, description, due_date, project, recurrence, notes, agent, effort, work_status, instructions, kind, paused, quadrant, delegate, follow_up, deadline)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             t.id,
             t.title,
@@ -272,6 +276,7 @@ fn insert_task_row(conn: &Connection, t: &Task) -> Result<(), String> {
             t.quadrant.map(|q| q.to_string()),
             t.delegate,
             t.follow_up.map(|d| d.format("%Y-%m-%d").to_string()),
+            t.deadline.map(|d| d.format("%Y-%m-%d").to_string()),
         ],
     )
     .map_err(|e| format!("Failed to insert task {}: {}", t.id, e))?;
@@ -305,7 +310,7 @@ fn migrate_from_markdown(db_path: &Path, conn: &mut Connection) -> Result<(), St
 
 fn load_from_conn(conn: &Connection) -> Result<TaskFile, String> {
     let mut stmt = conn
-        .prepare("SELECT id, title, status, priority, tags, created, updated, description, due_date, project, recurrence, notes, agent, effort, work_status, instructions, kind, paused, quadrant, delegate, follow_up FROM tasks ORDER BY id")
+        .prepare("SELECT id, title, status, priority, tags, created, updated, description, due_date, project, recurrence, notes, agent, effort, work_status, instructions, kind, paused, quadrant, delegate, follow_up, deadline FROM tasks ORDER BY id")
         .map_err(|e| format!("Failed to prepare query: {}", e))?;
     let rows = stmt
         .query_map([], row_to_task)
@@ -1238,7 +1243,7 @@ mod tests {
             notes: vec![],
             agent: None,
             effort: None,
-            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
+            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
         }
     }
 
@@ -1352,7 +1357,7 @@ mod tests {
             notes: vec!["note-a".to_string(), "note-b".to_string()],
             agent: Some("command-center".to_string()),
             effort: Some(Effort::Medium),
-            work_status: Some(WorkStatus::InProgress), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
+            work_status: Some(WorkStatus::InProgress), kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
         });
         save(&path, &tf).unwrap();
 
@@ -1580,6 +1585,29 @@ mod tests {
         reloaded.tasks[0].instructions = Some("do it".to_string());
         save(&path, &reloaded).unwrap();
         assert_eq!(load(&path).unwrap().tasks[0].instructions.as_deref(), Some("do it"));
+    }
+
+    #[test]
+    fn deadline_column_is_added_to_an_old_database() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id INTEGER PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, priority TEXT NOT NULL,
+                    tags TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, updated TEXT, description TEXT,
+                    due_date TEXT, project TEXT, recurrence TEXT, notes TEXT NOT NULL DEFAULT '', agent TEXT, effort TEXT
+                );
+                INSERT INTO tasks (id, title, status, priority, tags, created) VALUES (1, 'Old', 'open', 'medium', '', '2026-01-01T00:00:00+00:00');",
+            )
+            .unwrap();
+        }
+        let mut tf = load(&path).unwrap();
+        assert_eq!(tf.tasks[0].deadline, None);
+        tf.tasks[0].deadline = NaiveDate::from_ymd_opt(2027, 5, 6);
+        save(&path, &tf).unwrap();
+        assert_eq!(load(&path).unwrap().tasks[0].deadline, NaiveDate::from_ymd_opt(2027, 5, 6));
     }
 
     fn patch(f: impl FnOnce(&mut ProjectPatch)) -> ProjectPatch {

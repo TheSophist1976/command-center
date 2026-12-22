@@ -362,7 +362,7 @@ pub fn complete(tf: &mut TaskFile, id: u32, actor: Actor, today: NaiveDate) -> R
         // A recurring task stays with the person it was handed to; the follow-up date is
         // for that one occurrence, so the next one starts without it.
         delegate: parent.delegate.clone(),
-        follow_up: None,
+        follow_up: None, deadline: None,
     };
     tf.next_id += 1;
     tf.tasks.push(next.clone());
@@ -397,7 +397,7 @@ mod tests {
             effort: None,
             work_status: ws,
             kind: TaskKind::Task,
-            paused: false, quadrant: None, delegate: None, follow_up: None,
+            paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
         }
     }
 
@@ -559,9 +559,11 @@ mod tests {
         t.quadrant = Some(crate::task::Quadrant::Important);
         t.delegate = Some("Dana".into());
         t.follow_up = Some(NaiveDate::from_ymd_opt(2026, 10, 30).unwrap());
+        t.deadline = Some(NaiveDate::from_ymd_opt(2026, 11, 15).unwrap());
         tf.tasks.push(t);
         tf.next_id = 2;
         let next = complete(&mut tf, 1, Human, today()).unwrap().spawned.unwrap();
+        assert_eq!(next.deadline, None, "the deadline belongs to one occurrence");
         assert_eq!(next.delegate.as_deref(), Some("Dana"));
         assert_eq!(next.quadrant, Some(crate::task::Quadrant::Important));
         assert_eq!(next.follow_up, None);

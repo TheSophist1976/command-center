@@ -29,6 +29,7 @@ pub struct AddArgs {
     pub quadrant: Option<String>,
     pub delegate: Option<String>,
     pub follow_up: Option<String>,
+    pub deadline: Option<String>,
 }
 
 #[derive(Default)]
@@ -63,6 +64,24 @@ pub struct EditArgs {
     pub quadrant: Option<String>,
     pub delegate: Option<String>,
     pub follow_up: Option<String>,
+    /// An empty string clears the deadline.
+    pub deadline: Option<String>,
+}
+
+/// Apply a deadline change to `t`: `None` leaves it, `Some("")` clears it, anything else
+/// is a date (`YYYY-MM-DD` or a weekday). Unlike the target date, a past deadline is fine.
+pub(crate) fn apply_deadline(t: &mut Task, deadline: Option<&str>, today: chrono::NaiveDate) -> Result<(), String> {
+    match deadline {
+        None => {}
+        Some("") => t.deadline = None,
+        Some(s) => {
+            t.deadline = Some(
+                parser::parse_due_date_input(s, today)
+                    .ok_or_else(|| format!("Invalid deadline: '{}'. Use YYYY-MM-DD or a weekday", s))?,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Apply the quadrant / delegate / follow-up / agent changes of an add or edit to `t`.
@@ -171,10 +190,11 @@ pub fn add_as(path: &Path, args: AddArgs, actor: Actor) -> Result<String, (i32, 
         notes: Vec::new(),
         agent,
         effort: None,
-        work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
+        work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
     };
     apply_assignment(&mut task, &people, actor, None, args.quadrant.as_deref(), args.delegate.as_deref(), args.follow_up.as_deref(), today)
         .map_err(|e| (1, e))?;
+    apply_deadline(&mut task, args.deadline.as_deref(), today).map_err(|e| (1, e))?;
     task_file.tasks.push(task);
     task_file.commit().map_err(|e| (1, e))?;
     Ok(format!("Created task {}: {}", id, args.title))
@@ -403,6 +423,9 @@ pub fn show(path: &Path, id: u32) -> Result<String, (i32, String)> {
     if let Some(d) = t.due_date {
         out.push_str(&format!("due: {}\n", d.format("%Y-%m-%d")));
     }
+    if let Some(d) = t.deadline {
+        out.push_str(&format!("deadline: {}\n", d.format("%Y-%m-%d")));
+    }
     if let Some(ref p) = t.project {
         out.push_str(&format!("project: {}\n", p));
     }
@@ -503,6 +526,7 @@ pub fn edit_as(path: &Path, id: u32, args: EditArgs, actor: Actor, force: bool) 
     }
     apply_assignment(t, &people, actor, args.agent.as_deref(), args.quadrant.as_deref(), args.delegate.as_deref(), args.follow_up.as_deref(), today)
         .map_err(|e| (1, e))?;
+    apply_deadline(t, args.deadline.as_deref(), today).map_err(|e| (1, e))?;
     if let Some(d) = args.description {
         t.description = Some(d);
     }
@@ -754,7 +778,7 @@ pub fn service_add(path: &Path, args: AddArgs, recur: &str, today: chrono::Naive
         effort: None,
         work_status: None,
         kind: crate::task::TaskKind::Service,
-        paused: false, quadrant: None, delegate: None, follow_up: None,
+        paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
     });
     task_file.commit().map_err(|e| (1, e))?;
     Ok(format!("Created service {}: {} (next run {})", id, args.title, due_date))
@@ -885,7 +909,7 @@ mod tests {
             notes: Vec::new(),
             agent: Some(agent.to_string()),
             effort: None,
-            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
+            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
         }
     }
 
@@ -1420,6 +1444,62 @@ mod tests {
         edit(&path, 1, EditArgs { follow_up: Some("2000-01-01".into()), ..Default::default() }).unwrap();
         assert_eq!(db::load(&path).unwrap().tasks[0].follow_up.unwrap().to_string(), "2000-01-01");
         assert!(edit(&path, 1, EditArgs { follow_up: Some("someday".into()), ..Default::default() }).is_err());
+    }
+
+    fn deadline_of(path: &std::path::Path) -> Option<chrono::NaiveDate> {
+        db::load(path).unwrap().tasks[0].deadline
+    }
+
+    #[test]
+    fn deadline_can_be_added_edited_and_cleared() {
+        let (_dir, path) = setup();
+        add(&path, AddArgs { deadline: Some("2099-03-01".into()), ..plain("T") }).unwrap();
+        assert_eq!(deadline_of(&path), chrono::NaiveDate::from_ymd_opt(2099, 3, 1));
+        edit(&path, 1, EditArgs { deadline: Some("2099-04-02".into()), ..Default::default() }).unwrap();
+        assert_eq!(deadline_of(&path), chrono::NaiveDate::from_ymd_opt(2099, 4, 2));
+        edit(&path, 1, EditArgs { deadline: Some("".into()), ..Default::default() }).unwrap();
+        assert_eq!(deadline_of(&path), None);
+    }
+
+    #[test]
+    fn deadline_accepts_past_dates_but_due_does_not() {
+        let (_dir, path) = setup();
+        add(&path, plain("T")).unwrap();
+        edit(&path, 1, EditArgs { deadline: Some("2000-01-01".into()), ..Default::default() }).unwrap();
+        assert_eq!(deadline_of(&path), chrono::NaiveDate::from_ymd_opt(2000, 1, 1));
+        assert!(edit(&path, 1, EditArgs { due: Some("2000-01-01".into()), ..Default::default() }).is_err());
+        assert!(add(&path, AddArgs { due: Some("2000-01-01".into()), ..plain("U") }).is_err());
+    }
+
+    #[test]
+    fn deadline_and_due_are_independent() {
+        let (_dir, path) = setup();
+        add(&path, AddArgs { due: Some("2099-01-10".into()), deadline: Some("2099-02-20".into()), ..plain("T") }).unwrap();
+        edit(&path, 1, EditArgs { due: Some("2099-01-11".into()), ..Default::default() }).unwrap();
+        let t = db::load(&path).unwrap().tasks.remove(0);
+        assert_eq!((t.due_date, t.deadline), (chrono::NaiveDate::from_ymd_opt(2099, 1, 11), chrono::NaiveDate::from_ymd_opt(2099, 2, 20)));
+        edit(&path, 1, EditArgs { deadline: Some("2099-02-21".into()), ..Default::default() }).unwrap();
+        let t = db::load(&path).unwrap().tasks.remove(0);
+        assert_eq!((t.due_date, t.deadline), (chrono::NaiveDate::from_ymd_opt(2099, 1, 11), chrono::NaiveDate::from_ymd_opt(2099, 2, 21)));
+    }
+
+    #[test]
+    fn invalid_deadline_is_rejected_and_task_unchanged() {
+        let (_dir, path) = setup();
+        add(&path, AddArgs { deadline: Some("2099-03-01".into()), ..plain("T") }).unwrap();
+        assert!(edit(&path, 1, EditArgs { deadline: Some("someday".into()), ..Default::default() }).is_err());
+        assert_eq!(deadline_of(&path), chrono::NaiveDate::from_ymd_opt(2099, 3, 1));
+        assert!(add(&path, AddArgs { deadline: Some("someday".into()), ..plain("U") }).is_err());
+        assert_eq!(db::load(&path).unwrap().tasks.len(), 1);
+    }
+
+    #[test]
+    fn show_prints_deadline_line_only_when_set() {
+        let (_dir, path) = setup();
+        add(&path, plain("T")).unwrap();
+        assert!(!show(&path, 1).unwrap().contains("deadline:"));
+        edit(&path, 1, EditArgs { deadline: Some("2099-03-01".into()), ..Default::default() }).unwrap();
+        assert!(show(&path, 1).unwrap().contains("deadline: 2099-03-01\n"));
     }
 
     #[test]

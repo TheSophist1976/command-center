@@ -135,6 +135,10 @@ pub enum Command {
         /// When to follow up with the delegate (YYYY-MM-DD or a weekday)
         #[arg(long)]
         follow_up: Option<String>,
+
+        /// Deadline: when the task is actually due (YYYY-MM-DD or a weekday; past dates allowed)
+        #[arg(long)]
+        deadline: Option<String>,
     },
 
     /// List tasks
@@ -231,6 +235,10 @@ pub enum Command {
         /// When to follow up with the delegate (YYYY-MM-DD or a weekday; "" clears)
         #[arg(long)]
         follow_up: Option<String>,
+
+        /// Deadline: when the task is actually due (YYYY-MM-DD or a weekday; past dates allowed; "" clears)
+        #[arg(long)]
+        deadline: Option<String>,
 
         /// Skip the state transition rules (human only; never sets agent-only states)
         #[arg(long)]

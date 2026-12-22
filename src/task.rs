@@ -478,6 +478,10 @@ pub struct Task {
     /// When to check back with the delegate; only meaningful with `delegate`.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_option_date")]
     pub follow_up: Option<NaiveDate>,
+    /// When the task is actually due. Independent of `due_date` (the target date); never
+    /// affects ordering, recurrence or the review hand-off.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "serialize_option_date")]
+    pub deadline: Option<NaiveDate>,
 }
 
 impl Task {
@@ -709,7 +713,7 @@ mod tests {
             notes: vec![],
             agent: None,
             effort: None,
-            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None,
+            work_status: None, kind: Default::default(), paused: false, quadrant: None, delegate: None, follow_up: None, deadline: None,
         }
     }
 
@@ -892,6 +896,7 @@ mod tests {
         assert!(!json.contains("\"updated\""));
         assert!(!json.contains("\"description\""));
         assert!(!json.contains("\"due_date\""));
+        assert!(!json.contains("\"deadline\""));
         assert!(!json.contains("\"project\""));
     }
 
@@ -901,6 +906,7 @@ mod tests {
         task.updated = Some(Utc.with_ymd_and_hms(2025, 6, 1, 12, 0, 0).unwrap());
         task.description = Some("A description".to_string());
         task.due_date = Some(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap());
+        task.deadline = Some(NaiveDate::from_ymd_opt(2026, 1, 15).unwrap());
         task.project = Some("myproject".to_string());
         task.tags = vec!["alpha".to_string(), "beta".to_string()];
 
@@ -908,6 +914,7 @@ mod tests {
         assert!(json.contains("\"updated\""));
         assert!(json.contains("\"description\":\"A description\""));
         assert!(json.contains("\"due_date\":\"2025-12-31\""));
+        assert!(json.contains("\"deadline\":\"2026-01-15\""));
         assert!(json.contains("\"project\":\"myproject\""));
         assert!(json.contains("\"alpha\""));
     }
