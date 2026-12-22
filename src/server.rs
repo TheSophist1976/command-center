@@ -253,6 +253,8 @@ pub struct AddTaskRequest {
     pub quadrant: Option<String>,
     pub delegate: Option<String>,
     pub follow_up: Option<String>,
+    /// `""` clears the deadline on edit.
+    pub deadline: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -314,6 +316,8 @@ async fn add_task(
         &mut new_task, &people, Actor::Human, None, req.quadrant.as_deref(), req.delegate.as_deref(), req.follow_up.as_deref(), today,
     )
     .map_err(|e| app_error(StatusCode::BAD_REQUEST, e))?;
+    crate::commands::apply_deadline(&mut new_task, req.deadline.as_deref(), today)
+        .map_err(|e| app_error(StatusCode::BAD_REQUEST, e))?;
     task_file.tasks.push(new_task.clone());
     task_file.commit().map_err(|e| app_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(new_task))
@@ -338,6 +342,8 @@ pub struct EditTaskRequest {
     pub quadrant: Option<String>,
     pub delegate: Option<String>,
     pub follow_up: Option<String>,
+    /// `""` clears the deadline on edit.
+    pub deadline: Option<String>,
 }
 
 async fn edit_task(
@@ -440,6 +446,8 @@ async fn edit_task(
             t, &people, Actor::Human, req.agent.as_deref(), req.quadrant.as_deref(), req.delegate.as_deref(), req.follow_up.as_deref(), today,
         )
         .map_err(|e| app_error(StatusCode::BAD_REQUEST, e))?;
+        crate::commands::apply_deadline(t, req.deadline.as_deref(), today)
+            .map_err(|e| app_error(StatusCode::BAD_REQUEST, e))?;
         if let Some(d) = req.description {
             t.description = Some(d);
         }
@@ -1489,6 +1497,42 @@ mod tests {
         let r = send("PATCH", "/api/tasks/1", Some(r#"{"delegate":""}"#)).await.unwrap();
         let v = body_json(r).await;
         assert!(v.get("delegate").is_none() && v.get("follow_up").is_none(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn edit_task_sets_and_clears_deadline() {
+        let (_dir, state) = make_state();
+        let send = sender(router(state));
+        send("POST", "/api/tasks", Some(r#"{"title":"T","due":"2099-01-01"}"#)).await.unwrap();
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"deadline":"2000-01-01"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v = body_json(r).await;
+        assert_eq!((v["deadline"].as_str(), v["due_date"].as_str()), (Some("2000-01-01"), Some("2099-01-01")), "{v}");
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"deadline":""}"#)).await.unwrap();
+        let v = body_json(r).await;
+        assert!(v.get("deadline").is_none() && v["due_date"] == "2099-01-01", "{v}");
+    }
+
+    #[tokio::test]
+    async fn add_task_accepts_deadline() {
+        let (_dir, state) = make_state();
+        let send = sender(router(state));
+        let r = send("POST", "/api/tasks", Some(r#"{"title":"T","deadline":"2099-02-03"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await["deadline"], "2099-02-03");
+    }
+
+    #[tokio::test]
+    async fn invalid_deadline_is_a_bad_request_and_changes_nothing() {
+        let (_dir, state) = make_state();
+        let send = sender(router(state));
+        let r = send("POST", "/api/tasks", Some(r#"{"title":"T","deadline":"someday"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        send("POST", "/api/tasks", Some(r#"{"title":"U","deadline":"2099-02-03"}"#)).await.unwrap();
+        let r = send("PATCH", "/api/tasks/1", Some(r#"{"deadline":"someday"}"#)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v = body_json(send("GET", "/api/tasks/1", None).await.unwrap()).await;
+        assert_eq!(v["deadline"], "2099-02-03", "{v}");
     }
 
     #[tokio::test]
